@@ -1801,6 +1801,15 @@ namespace Jvedio.Core.Lan
                 // metadata_video / metadata_to_actor 都不带 DBId，只能 join metadata 取
                 string joinMetadata = " join metadata on metadata.DataID=";
 
+                // 我的文件夹（磁盘目录）：用户真正的分类方式，放在题材之前。
+                // 与 genres 的差别是**不截断到 30/40**：这个组的价值就在于「能看全」，
+                // 被截掉的那几个恰恰可能是他要找的。上限 200 只作性能护栏
+                // （实测全库 52 个非空文件夹、单库最多 40 个，200 远超实际）。
+                data["folders"] = TopValues(mapper,
+                    "select " + FolderSqlExpr("metadata.Path") + " as Folder from metadata" +
+                    $" where metadata.DataType=0 and metadata.Path is not null and metadata.Path != ''{dbWhere}",
+                    200);
+
                 // 分类：Genre 是无分隔符拼接文本，只能整体统计
                 data["genres"] = TopValues(mapper,
                     "select metadata.Genre from metadata" +
@@ -1974,15 +1983,40 @@ namespace Jvedio.Core.Lan
             var list = new List<LibraryDto>();
             try {
                 var dbs = MapperManager.appDatabaseMapper?.SelectList();
-                if (dbs != null) {
-                    foreach (var db in dbs) {
-                        list.Add(new LibraryDto {
-                            DBId = db.DBId,
-                            Name = db.Name,
-                            Count = 0,
-                            ImageUrl = $"/image/library/{db.DBId}"
-                        });
+                if (dbs == null)
+                    return list;
+
+                // 各库实际影片数：以前这里硬编码 Count = 0，移动端库列表永远显示 0 部，
+                // 用户没法判断哪个库是空的/是不是还没扫完。
+                var counts = new Dictionary<long, long>();
+                try {
+                    var mapper = MapperManager.videoMapper;
+                    var rows = mapper?.Select(
+                        "select DBId, count(*) as C from metadata where DataType=0 group by DBId");
+                    if (rows != null) {
+                        foreach (var row in rows) {
+                            object dbIdVal, countVal;
+                            row.TryGetValue("DBId", out dbIdVal);
+                            row.TryGetValue("C", out countVal);
+                            if (dbIdVal == null || countVal == null)
+                                continue;
+                            counts[Convert.ToInt64(dbIdVal)] = Convert.ToInt64(countVal);
+                        }
                     }
+                } catch (Exception ex) {
+                    // 统计失败只让数字退化，不影响库列表本身可用
+                    App.Logger?.Warn($"LAN /api/libraries 统计影片数失败: {ex.Message}");
+                }
+
+                foreach (var db in dbs) {
+                    long count;
+                    counts.TryGetValue(db.DBId, out count);
+                    list.Add(new LibraryDto {
+                        DBId = db.DBId,
+                        Name = db.Name,
+                        Count = count,
+                        ImageUrl = $"/image/library/{db.DBId}"
+                    });
                 }
             } catch {
                 // 库表读取失败时返回空列表，不影响其余接口
@@ -2033,7 +2067,7 @@ namespace Jvedio.Core.Lan
 
             // 筛选参数：字段名直接作为 query key，多值用逗号分隔
             var filters = new Dictionary<string, string[]>();
-            foreach (string field in new[] { "genres", "studios", "series", "directors", "actors" }) {
+            foreach (string field in new[] { "folders", "genres", "studios", "series", "directors", "actors" }) {
                 string raw = GetQuery(request, field);
                 if (string.IsNullOrWhiteSpace(raw))
                     continue;
@@ -2784,6 +2818,69 @@ namespace Jvedio.Core.Lan
         }
 
         /// <summary>
+        /// 「分类文件夹」的 SQL 表达式：取路径里<b>相对库根</b>的第一级目录名
+        /// （也就是盘符之后的第 3 级目录）。
+        /// <para>
+        /// <b>为什么按相对库根而不是全路径：</b>同一个文件夹名分布在多个根目录下——
+        /// 实测 <c>G:\爱的\有码\jk</c>、<c>H:\文档\有码\jk</c>、<c>I:\文件\有码\jk</c>
+        /// 都叫 <c>jk</c>。若按全路径分组，用户会看到三份互不相干的 <c>jk</c>，
+        /// 而他心里只有一个「jk 文件夹」。库根固定是「盘符之后的两级」
+        /// （<c>G:\爱的\有码</c> / <c>H:\文档\短片</c> / <c>I:\文件\短片</c>），
+        /// 所以跳过盘符 + 两级根目录，剩下的第一段就是分类文件夹名。
+        /// </para>
+        /// <para>
+        /// 实现：逐级 substr 掉「盘符 + 两级库根」，再截到下一个分隔符之前。
+        /// 分隔符先统一成 <c>\</c>，同时兼容库里可能存在的 <c>/</c> 路径。
+        /// 路径不足 3 级（文件直接放在库根下）时结果为空串，不参与统计。
+        /// </para>
+        /// <para>
+        /// 与 C# 侧 <see cref="FolderOf"/> 同一口径：两处必须一致，
+        /// 否则「面板里点数」和「列表里筛出来的条数」会对不上。
+        /// </para>
+        /// </summary>
+        private static string FolderSqlExpr(string pathColumn)
+        {
+            string norm = $"replace({pathColumn}, '/', '\\')";
+            string afterDrive = $"substr({norm}, instr({norm}, '\\') + 1)";
+            string afterRoot1 = $"substr({afterDrive}, instr({afterDrive}, '\\') + 1)";
+            string afterRoot2 = $"substr({afterRoot1}, instr({afterRoot1}, '\\') + 1)";
+            // instr 返回 0（没有下一个分隔符，即这条路径没有再深的目录）时长度是 -1；
+            // SQLite 的 substr 第三个参数为负会返回空串，正好等价于「取不到」。
+            return $"substr({afterRoot2}, 1, instr({afterRoot2}, '\\') - 1)";
+        }
+
+        /// <summary>
+        /// 从完整文件路径取「分类文件夹名」，口径与 <see cref="FolderSqlExpr"/> 完全一致：
+        /// 跳过盘符与库根的两级目录，取第 3 级目录名；取不到返回空串。
+        /// <para>
+        /// 按相对库根而不是全路径取，原因见 <see cref="FolderSqlExpr"/>：
+        /// 同名文件夹分布在三个根目录下，用全路径会把同一批片拆成三种分类。
+        /// </para>
+        /// </summary>
+        private static string FolderOf(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return string.Empty;
+
+            // 统一分隔符：库里可能混有 / 形式的路径
+            string[] segs = path.Replace('/', '\\')
+                .Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            if (segs.Length == 0)
+                return string.Empty;
+
+            // 最后一段是文件名，不参与目录层级
+            int dirCount = segs.Length - 1;
+            // 盘符（G:）占一级；UNC 路径（\\NAS\share\...）经 RemoveEmptyEntries 后
+            // 与 SQL 表达式同样从 NAS 开始算，两侧结果一致
+            int start = (segs[0].Length == 2 && segs[0][1] == ':') ? 1 : 0;
+            // 库根固定占两级，第 3 级才是分类文件夹
+            int index = start + 2;
+            if (index >= dirCount)
+                return string.Empty;
+            return segs[index];
+        }
+
+        /// <summary>
         /// 构造单个筛选维度的 SQL 条件。
         /// <para>
         /// 安全要点：字段名走白名单，值只做单引号转义（'' 表示一个字面单引号）。
@@ -2806,6 +2903,13 @@ namespace Jvedio.Core.Lan
             string inList = string.Join(",", escaped);
 
             switch (field) {
+                case "folders":
+                    // 「分类文件夹」= 磁盘上的目录名，是用户真正的分类方式。
+                    // 必须按目录段**精确相等**匹配：用 like '%jk%' 会把 jk皮鞋、jk丝
+                    // 一起命中（实测 jk 文件夹 237 条，关键词搜 jk 却是 395 条
+                    // 全库 / 366 条有码库），与他数的对不上。
+                    return FolderSqlExpr("metadata.Path") + $" in ({inList})";
+
                 case "genres":
                     // Genre 是多值字段（\u0007 分隔，首尾无分隔符），必须按 token 精确匹配：
                     // 用 like '%值%' 做子串匹配会把「超巨乳」也当成「巨乳」命中。
@@ -2935,6 +3039,8 @@ namespace Jvedio.Core.Lan
                 // 文件名：短片（无识别码）时前端用它作为显示名，
                 // 否则这些记录在界面上只能显示"未知编号"
                 FileName = GetDisplayFileName(v.Path),
+                // 分类文件夹（磁盘目录名）：用户的真实分类，库里没有字段，从路径现取
+                Folder = FolderOf(v.Path),
                 SmallImageUrl = $"/image/small/{v.DataID}",
                 BigImageUrl = $"/image/big/{v.DataID}"
             };
@@ -2965,6 +3071,9 @@ namespace Jvedio.Core.Lan
                 // 详情页/播放页标题需要它作为兜底显示名，
                 // 否则这类记录只能显示 "#4521"。
                 FileName = s.FileName,
+                // 详情页也要带分类文件夹（从 VideoSummaryDto 继承来的字段，必须显式赋值，
+                // 否则这里是新对象、详情页拿不到列表里显示的那个分类）
+                Folder = s.Folder,
                 ReleaseDate = s.ReleaseDate,
                 ReleaseYear = s.ReleaseYear,
                 Size = s.Size,

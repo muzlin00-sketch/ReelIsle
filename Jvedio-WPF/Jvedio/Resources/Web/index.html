@@ -4928,13 +4928,23 @@ html {
      ============================================================ */
 
   // 后端字段名 -> 中文标签
+  // 顺序就是面板里的分组顺序。「我的文件夹」放最前面：
+  // 题材（Genre）是 javbus 的繁体词表，不是用户自己的分类方式；
+  // 他真正在用的是磁盘上的目录（jk / 女仆 / 丝 …），所以这个组必须排第一。
   var FILTER_LABELS = {
+    folders: '我的文件夹',
     genres: '分类',
     studios: '发行商',
     series: '系列',
     directors: '导演',
     actors: '演员',
   };
+
+  // 各分组最多渲染多少项。未列出的用默认 30。
+  // 「我的文件夹」不截断：这个功能的意义就是「能看全自己分了哪些文件夹」，
+  // 被截掉的恰恰可能是他在找的那个；后端最多给 200 项兜底。
+  var FILTER_SHOW_MAX = { folders: 200 };
+  var FILTER_SHOW_DEFAULT = 30;
 
   var filtersData = null;
   // filtersData 属于哪个库。/api/filters?dbId=N 是按库统计的，
@@ -4992,20 +5002,26 @@ html {
 
     Object.keys(FILTER_LABELS).forEach(function (key) {
       var list = filtersData[key];
-      if (!list || !list.length) return;
 
       // 恢复进来的筛选值可能属于别的库、或那一项已经被删掉：
       // 只保留后端**本库**真实存在的值，否则会出现「有筛选在生效、
       // 面板里却找不到那个 chip」的隐形条件。对照的是完整 list，
       // 不是下面只渲染的前 30 项——排在第 31 位之后的值也是合法值。
+      //
+      // 这段必须放在「本组为空就不渲染」之前：某个库一个文件夹都没有时，
+      // 恢复出来的 folders 若还挂在 state.filters 上，列表会被一个
+      // 面板里根本看不见的条件筛成 0 条。
       if (Array.isArray(state.filters[key])) {
         var known = {};
-        list.forEach(function (item) { known[item.Name] = 1; });
+        (list || []).forEach(function (item) { known[item.Name] = 1; });
         var kept = state.filters[key].filter(function (v) { return known[v]; });
         if (kept.length !== state.filters[key].length) pruned = true;
         if (kept.length) state.filters[key] = kept;
         else delete state.filters[key];
       }
+
+      // 没有取值就不渲染这一组（空库 / 该库没有分类文件夹时不留空组）
+      if (!list || !list.length) return;
 
       var group = el('div', 'filter-group');
 
@@ -5017,8 +5033,9 @@ html {
       group.appendChild(label);
 
       var wrap = el('div', 'chip-wrap');
-      // 只展示前 30 项，避免面板过长（后端已按频次排序）
-      list.slice(0, 30).forEach(function (item) {
+      // 默认只展示前 30 项，避免面板过长（后端已按频次排序）；
+      // 「我的文件夹」见 FILTER_SHOW_MAX 的说明，全量展示。
+      list.slice(0, FILTER_SHOW_MAX[key] || FILTER_SHOW_DEFAULT).forEach(function (item) {
         var chip = el('button', 'chip');
         chip.type = 'button';
         chip.dataset.field = key;

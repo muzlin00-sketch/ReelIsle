@@ -59,6 +59,16 @@ namespace Jvedio.Entity.Dto
         /// <summary>演员名列表</summary>
         public List<string> Actors { get; set; } = new List<string>();
 
+        /// <summary>
+        /// 「分类文件夹」：磁盘上相对库根的第 3 级目录名（如 jk / 女仆 / 丝）。
+        /// <para>
+        /// 这是用户真正的分类方式，但库里没有任何字段存它，只能从
+        /// <c>metadata.Path</c> 现场取；取不到时为空串（文件直接放在库根下）。
+        /// 口径与筛选接口 <c>folders=</c> 完全一致，见 LanServer.FolderOf。
+        /// </para>
+        /// </summary>
+        public string Folder { get; set; }
+
         /// <summary>小图（卡片封面）URL</summary>
         public string SmallImageUrl { get; set; }
 
