@@ -17,8 +17,6 @@ namespace Jvedio
 {
     public class VideoParser : IScan
     {
-        private const string CHARACTERS = "abcdefghijklmn";
-
         /// <summary>
         /// 兜底最小文件大小（字节）。0 表示不限制。
         /// <para>
@@ -49,6 +47,15 @@ namespace Jvedio
         /// </summary>
         public static long MinFileSizeBytes => (long)ConfigManager.ScanConfig.MinFileSize * 1024 * 1024;
 
+        /// <summary>
+        /// 旧版分段特征串（形如 <c>-,_,cd,-cd,hd,whole</c>）。
+        /// <para>
+        /// 分段判定已改为固定识别 <c>cd</c> / <c>part</c> / <c>disc</c> 后缀 + 末尾数字
+        /// （见 <see cref="HandleSubSection"/>），<b>不再读取本配置</b>：旧实现把这里的词当成
+        /// 「文件名任意位置出现」的正则片段，正是 <c>onez-128</c> 的 <c>-12</c> 被当作序号、
+        /// 4 部互不相关的短片凑出 1~4 的根因。保留属性只为兼容既有引用。
+        /// </para>
+        /// </summary>
         public static string SubSectionFeature { get; set; } = "-,_,cd,-cd,hd,whole";
 
         public static List<string> FilePattern { get; set; } = new List<string>();
@@ -175,6 +182,60 @@ namespace Jvedio
                 new System.IO.FileInfo(filePath).Length >= MinFileSizeBytes;
         }
 
+        /// <summary>扫描时一律跳过的系统垃圾文件名（按文件名全等、忽略大小写比较）。</summary>
+        private static readonly string[] JUNK_FILE_NAMES = { "Thumbs.db", ".DS_Store", "desktop.ini" };
+
+        /// <summary>扫描时一律跳过的系统目录名（路径中任一级命中即跳过，含子目录）。</summary>
+        private static readonly string[] JUNK_DIRECTORIES = { ".Trashes", "$RECYCLE.BIN" };
+
+        private static readonly char[] PATH_SEPARATORS = { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
+
+        /// <summary>
+        /// 判断路径是否属于「系统垃圾 / AppleDouble 资源叉」，扫描枚举与解析时一律不导入。
+        /// <para>
+        /// 为什么必须过滤：macOS 在非 HFS 磁盘上会为每个文件生成 <c>._原名</c> 的 AppleDouble 文件
+        /// 保存资源叉，在 Windows 上它看起来就是同名的 <c>.mp4</c>，只是前缀多了 <c>._</c>，
+        /// 大小恒为 4KB 左右。枚举阶段不过滤就会被当成影片：先按「同一部片、路径变了」把已有记录的
+        /// <c>Path</c> 改写成这个 stub（大小仍保留原片的 11GB），界面上完全正常、点播放才炸；
+        /// 或者直接把 4KB 的 stub 当作新影片导入（<c>Size=4096</c>）。
+        /// </para>
+        /// <para>
+        /// 只按<b>文件名前缀</b> <c>._</c> 判断，不能用 <c>Contains("._")</c>：
+        /// <c>abc._mkv</c>、<c>某某._ver2.mp4</c> 这类正常文件名中间也可能出现 <c>._</c>。
+        /// </para>
+        /// <para>
+        /// 零字节文件<b>不</b>在这里过滤：是否跳过由「最小文件大小」决定
+        /// （<see cref="MinFileSizeBytes"/>，配置默认 0 = 不限制，见 <c>ScanConfig.DEFAULT_MIN_FILE_SIZE</c>），
+        /// 库里已有 0 字节记录，改成这里硬跳过会改变既有行为。要排除小文件请让用户调大最小文件大小。
+        /// </para>
+        /// </summary>
+        public static bool IsSystemJunk(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return true; // 空路径不可能对应可导入的影片
+
+            string fileName = Path.GetFileName(path);
+            if (fileName.StartsWith("._", StringComparison.Ordinal))
+                return true; // AppleDouble 资源叉
+
+            foreach (string junkName in JUNK_FILE_NAMES) {
+                if (fileName.Equals(junkName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            // 目录名判定：路径里任何一级目录（含子目录）命中就整条跳过，
+            // 这样 $RECYCLE.BIN\.Trashes 之类嵌套目录里的文件也不会被收进来。
+            string[] segments = path.Split(PATH_SEPARATORS, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string segment in segments) {
+                foreach (string junkDir in JUNK_DIRECTORIES) {
+                    if (segment.Equals(junkDir, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
         /// <summary>
         /// 递归列出目录下全部文件，替代原先闭源 QueryEngine 的 USN 日志枚举。
         /// <para>
@@ -203,8 +264,11 @@ namespace Jvedio
                     continue;
 
                 try {
-                    foreach (string file in Directory.EnumerateFiles(dir))
+                    foreach (string file in Directory.EnumerateFiles(dir)) {
+                        if (IsSystemJunk(file))
+                            continue;
                         result.Add(file);
+                    }
                 } catch (Exception e) {
                     // 单个目录不可读（权限、路径过长、设备被弹出）不影响其余部分
                     Logger.Warn($"跳过目录 {dir}：{e.Message}");
@@ -212,6 +276,8 @@ namespace Jvedio
 
                 try {
                     foreach (string sub in Directory.EnumerateDirectories(dir)) {
+                        if (IsSystemJunk(sub))
+                            continue; // 系统垃圾目录整棵跳过（避免进去枚举几百个 ._ 文件）
                         try {
                             FileAttributes attr = File.GetAttributes(sub);
                             if ((attr & FileAttributes.ReparsePoint) != 0)
@@ -288,8 +354,11 @@ namespace Jvedio
                 return result;
             foreach (var item in stringCollection) {
                 try {
-                    foreach (var path in Directory.GetFiles(item, "*.*", SearchOption.TopDirectoryOnly))
+                    foreach (var path in Directory.GetFiles(item, "*.*", SearchOption.TopDirectoryOnly)) {
+                        if (IsSystemJunk(path))
+                            continue;
                         result.Add(path);
+                    }
                 } catch {
                     continue;
                 }
@@ -312,106 +381,198 @@ namespace Jvedio
             return result;
         }
 
-        /// <summary>
-        /// 给出一组视频路径，返回否是分段视频，并返回分段的视频列表，以及不是分段的视频列表
-        /// </summary>
-        /// <param name="filePathList"></param>
-        /// <returns></returns>
+        #region 分段视频判定
 
-        public static (bool, List<string>, List<string>) HandleSubSection(List<string> filePathList)
+        /// <summary>判定为分段视频的最少段数。单个文件谈不上分段（旧实现 count=1 时只要求出现 "1"）。</summary>
+        private const int SUBSECTION_MIN_COUNT = 2;
+
+        /// <summary>判定为分段视频的最多段数。超过 20 段不可能是同一部片的切分。</summary>
+        private const int SUBSECTION_MAX_COUNT = 20;
+
+        /// <summary>
+        /// 同一组分段文件允许的最大 / 最小文件大小比（同量级上限）。
+        /// <para>
+        /// 分段是同一部片按时间等分或相近切分，段与段的大小通常差不到 2 倍；互不相关的影片
+        /// 可以差几十倍。20 是宽松上限：容忍个别段被截断 / 重新封装 / 分辨率不同，
+        /// 同时挡住 4KB 的 <c>._*</c> 垃圾与 7.5GB 正片这种相差 6 个数量级的组合。
+        /// </para>
+        /// </summary>
+        private const double SUBSECTION_MAX_SIZE_RATIO = 20.0;
+
+        /// <summary>
+        /// 文件名末尾的分段序号（作用于「去掉扩展名」之后的名字）。
+        /// <para>
+        /// 支持 <c>-1</c>、<c>_01</c>、<c>cd1</c>、<c>CD03</c>、<c>part2</c>、<c>disc 3</c> 等写法。两条硬约束：
+        /// </para>
+        /// <list type="bullet">
+        /// <item><b>必须贴着末尾</b>（<c>$</c>）：<c>[Thz.la]onez-128</c> 里的 <c>128</c> 是番号的一部分，不是第 128 段；</item>
+        /// <item>序号前面<b>不能紧跟数字</b>（<c>(?&lt;![0-9])</c>）：否则上面那个 128 会被截成 <c>28</c> 当成序号。</item>
+        /// </list>
+        /// </summary>
+        private static readonly Regex SubSectionTailIndexRegex = new Regex(
+            @"(?<![0-9])[-_ ]?(?:cd|part|disc)?[-_ ]?(?<index>[0-9]{1,2})$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>
+        /// 是否为隐藏文件。读属性失败（文件不存在 / 无权限 / 设备离线）时返回 <c>false</c>：
+        /// 隐藏属性只是「别碰它」的附加信号，拿不到就不据此排除；能否导入另有大小筛选与存在性检查。
+        /// </summary>
+        private static bool IsHiddenFile(string path)
         {
+            try {
+                return (File.GetAttributes(path) & FileAttributes.Hidden) != 0;
+            } catch (Exception) {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 判断一组「同一个识别码」下的视频路径是否为分段视频，并返回分段列表 / 非分段列表。
+        /// <para>
+        /// 判定规则（序号精确对应 + 量级一致）：
+        /// <list type="number">
+        /// <item>先剔除非视频扩展名、系统垃圾（<see cref="IsSystemJunk"/>，含 <c>._*</c>）与隐藏文件；</item>
+        /// <item>每个文件去掉扩展名后必须带一个<b>贴着末尾</b>的序号；</item>
+        /// <item>去掉序号后的前缀必须全部相同——这是「同一部片被切分」的核心特征；</item>
+        /// <item>N 个文件的序号集合必须恰好是 <c>{1..N}</c>：不重复、不缺号、不越界，与「第几个文件」一一对应；</item>
+        /// <item>段数 <c>2 &lt;= N &lt;= 20</c>，且各段大小同量级（最大 / 最小 <c>&lt;= 20</c>）。</item>
+        /// </list>
+        /// </para>
+        /// <para>
+        /// 旧实现的错误：把每个文件名里 <c>(-|_|cd|hd|whole)[0-9]{1,2}</c> 的<b>全部</b>匹配拼成一个字符串，
+        /// 再检查这个字符串里是否出现 1..N。于是序号和「第几个文件」毫无对应：
+        /// <c>[Thz.la]onez-128</c> 贡献 "-12"，4KB 的 <c>._[Thz.la]onez-128.mp4</c> 再贡献一份，凑成「2 段」；
+        /// 4 个互不相关的 <c>video_2022-04-*</c> 录屏凑出 1~4，被合并成一条记录。
+        /// </para>
+        /// <para>
+        /// <b>取舍：拿不准时一律判「不是分段」。</b> 误判为「是分段」会把几部互不相关的影片合并进一条，
+        /// 其余几部从列表里消失（库里 DataID=3377 就这样吞掉了 3 部短片），用户几乎不可能发现；
+        /// 误判为「不是分段」最多是同一部片被拆开、或重复视频多报一条，用户看得见也删得掉。
+        /// 数据丢失不可逆、重复可逆，所以所有边界一律倒向「不是分段」。
+        /// </para>
+        /// </summary>
+        /// <param name="filePathList">同一个识别码下的全部视频路径。</param>
+        /// <param name="independentPaths">
+        /// 判定为「互不相关的独立影片」的路径：能确定它们不是同一部片的分段（去掉序号后前缀不同），
+        /// 调用方应让它们各自成条导入，而不是按「重复视频」只保留最大的一个。判定为分段时为空。
+        /// </param>
+        /// <returns>(是否分段, 分段路径（按序号升序）, 不是分段的路径)</returns>
+        public static (bool, List<string>, List<string>) HandleSubSection(
+            List<string> filePathList, out List<string> independentPaths)
+        {
+            independentPaths = new List<string>();
             if (filePathList == null || filePathList.Count == 0)
                 return (false, new List<string>(), new List<string>());
 
-            bool isSubSection = true;
-            List<string> notSubSection = new List<string>();
+            HashSet<string> videoExtensions = new HashSet<string>(
+                (ScanTask.VIDEO_EXTENSIONS_LIST ?? new List<string>()).Concat(FilePattern ?? new List<string>()),
+                StringComparer.OrdinalIgnoreCase);
 
-            string fatherPath = new FileInfo(filePathList[0]).Directory.FullName;
-            bool sameFatherPath = filePathList.All(arg => fatherPath.ToLower()
-                .Equals(Jvedio.Common.FileHelper.TryGetFullName(arg)?.ToLower()));
+            List<string> paths = new List<string>();
+            foreach (string path in filePathList) {
+                if (string.IsNullOrWhiteSpace(path))
+                    continue;
+                try {
+                    // 双重防护：枚举阶段（ScanTask.ScanDir）已按 IsSystemJunk 过滤过，这里不依赖上游——
+                    // HandleSubSection 也会被「用户手动选中的文件列表」调用。4KB 的 ._ 资源叉一旦参与判定，
+                    // 会被当成「第一段」，整部片的大小也算错。
+                    if (IsSystemJunk(path) || IsHiddenFile(path) || !videoExtensions.Contains(Path.GetExtension(path)))
+                        continue;
+                } catch (Exception) {
+                    continue; // 路径畸形：不参与判定
+                }
+                paths.Add(path);
+            }
 
-            if (!sameFatherPath) {
-                // 并不是所有父目录都相同，提取出父目录最多的文件
-                Dictionary<string, int> fatherPathDic = new Dictionary<string, int>();
-                filePathList.ForEach(path => {
-                    string father_path = new FileInfo(path).Directory.FullName;
-                    if (fatherPathDic.ContainsKey(father_path))
-                        fatherPathDic[father_path] += 1;
-                    else
-                        fatherPathDic.Add(father_path, 1);
-                });
+            if (paths.Count == 0)
+                return (false, new List<string>(), new List<string>()); // 整组都是垃圾：一条都不导入
 
-                object maxKey = fatherPathDic.Count == 0
-                    ? null
-                    : fatherPathDic.OrderByDescending(arg => arg.Value).First().Key;
-                string maxValueKey = maxKey == null ? string.Empty : maxKey.ToString();
-                if (!string.IsNullOrEmpty(maxValueKey)) {
-                    try {
-                        var notsub = fatherPathDic.Where(arg => arg.Key != null &&
-                            !maxValueKey.Equals(Jvedio.Common.FileHelper.TryGetFullName(arg.Key))).ToList();
-                        notsub.ForEach(arg => notSubSection.Add(arg.Key));
-                    } catch (Exception e) {
-                        Logger.Error(e);
-                    }
+            // 目录最多的那一组参与分段判定（保留历史行为：分段一般就在同一个目录里）；
+            // 其余目录的文件交回调用方按重复视频处理，既不参与判定，也不被静默丢掉。
+            Dictionary<string, List<string>> folderGroups = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (string path in paths) {
+                string folder;
+                try {
+                    folder = Jvedio.Common.FileHelper.TryGetFullName(path) ?? string.Empty;
+                } catch (Exception) {
+                    folder = string.Empty;
+                }
+                if (!folderGroups.TryGetValue(folder, out List<string> group)) {
+                    group = new List<string>();
+                    folderGroups.Add(folder, group);
+                }
+                group.Add(path);
+            }
 
-                    filePathList = filePathList.Where(arg => maxValueKey.Equals(Jvedio.Common.FileHelper.TryGetFullName(arg))).ToList();
+            List<string> candidates;
+            List<string> otherFolders = new List<string>();
+            if (folderGroups.Count <= 1) {
+                candidates = paths;
+            } else {
+                KeyValuePair<string, List<string>> mainFolder = folderGroups.OrderByDescending(arg => arg.Value.Count).First();
+                candidates = mainFolder.Value;
+                foreach (var group in folderGroups) {
+                    if (group.Key.Equals(mainFolder.Key, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    otherFolders.AddRange(group.Value);
                 }
             }
 
-            // 目录都相同，判断是否分段视频的特征
+            List<string> notSubSection = new List<string>(candidates);
+            notSubSection.AddRange(otherFolders);
 
-            // -1,-2,-3,...
-            // cd1,cd2,...
-            // _1,_2,...
-            // fhd1,fhd2,...
-            // ...
-            StringBuilder builder = new StringBuilder();
-            foreach (var item in GetSubSectionFeature())
-                builder.Append(item + "|");
-            string regexFeature = "(" + builder.ToString().Substring(0, builder.Length - 1) + ")[0-9]{1,2}";
+            // 1. 段数范围：1 个文件谈不上分段，超过 20 段不可能是同一部片的切分
+            if (candidates.Count < SUBSECTION_MIN_COUNT || candidates.Count > SUBSECTION_MAX_COUNT)
+                return (false, new List<string>(), notSubSection);
 
-            builder.Clear();
-            List<string> originPaths = filePathList.Select(arg => arg).ToList();
-            filePathList = originPaths.Select(arg => Path.GetFileNameWithoutExtension(arg).ToLower()).OrderBy(arg => arg).ToList();
-            foreach (var item in filePathList)
-                foreach (var re in Regex.Matches(item, regexFeature))
-                    builder.Append(re.ToString());
-
-            string matchesName = builder.ToString();
-            for (int i = 1; i <= filePathList.Count; i++) {
-                isSubSection &= matchesName.IndexOf(i.ToString()) >= 0;
+            // 2. 取每个文件「末贴着的」序号（不是全文里的任意数字）
+            List<(string Path, string Prefix, int Index)> segments = new List<(string, string, int)>();
+            foreach (string path in candidates) {
+                string name = Path.GetFileNameWithoutExtension(path);
+                Match match = SubSectionTailIndexRegex.Match(name);
+                if (!match.Success)
+                    return (false, new List<string>(), notSubSection); // 有文件的末尾没有序号
+                string prefix = name.Substring(0, match.Index).TrimEnd('-', '_', ' ');
+                int index;
+                if (!int.TryParse(match.Groups["index"].Value, out index))
+                    return (false, new List<string>(), notSubSection);
+                segments.Add((path, prefix, index));
             }
 
-            if (!isSubSection) {
-                isSubSection = true;
-
-                // 数字后面存在 A,B,C……
-                // XXX-000-A
-                // XXX-000-B
-                builder.Clear();
-                foreach (var item in GetSubSectionFeature())
-                    builder.Append(item + "|");
-
-                regexFeature = "((" + builder.ToString().Substring(0, builder.Length - 1) + ")|[0-9]{1,})[a-n]{1}";
-
-                builder.Clear();
-                foreach (var item in filePathList)
-                    foreach (var re in Regex.Matches(item, regexFeature, RegexOptions.IgnoreCase))
-                        builder.Append(re.ToString());
-                matchesName = builder.ToString().ToLower();
-
-
-                for (int i = 0; i < Math.Min(filePathList.Count, CHARACTERS.Length); i++)
-                    isSubSection &= matchesName.IndexOf(CHARACTERS[i]) >= 0;
+            // 3. 去掉序号后的前缀必须全部相同（同一部片被切分的核心特征）。
+            //    先判前缀、再判序号：前缀不同说明这压根不是同一部片（只是识别码/末尾数字撞车），
+            //    比「序号不连续」更根本——库里 DataID=3377 的 4 部录屏前缀各不相同、序号是 5/34/38/39，
+            //    正是这一类，必须认成 4 部独立影片而不是「4 段缺号的分段」。
+            string prefix0 = segments[0].Prefix;
+            if (prefix0.Length == 0)
+                return (false, new List<string>(), notSubSection); // 名字就是 "1" / "cd1"：证据不足
+            if (segments.Any(arg => !string.Equals(arg.Prefix, prefix0, StringComparison.OrdinalIgnoreCase))) {
+                independentPaths.AddRange(segments.Select(arg => arg.Path));
+                return (false, new List<string>(), otherFolders);
             }
 
-            // 排序文件名
-            originPaths = originPaths.OrderBy(arg => arg).ToList();
-            if (!isSubSection)
-                return (isSubSection, new List<string>(), originPaths);
+            // 4. 序号必须恰好是 {1..N}：升序后第 i 个必须等于 i+1（同时覆盖缺号、重复、越界）
+            List<int> indexes = segments.Select(arg => arg.Index).OrderBy(arg => arg).ToList();
+            for (int i = 0; i < indexes.Count; i++) {
+                if (indexes[i] != i + 1)
+                    return (false, new List<string>(), notSubSection);
+            }
 
-            return (isSubSection, originPaths, notSubSection);
+            // 5. 各段必须同量级。只对同一识别码下的 2~4 个文件各取一次长度（FileInfo），不是目录遍历；
+            //    ParseVideo 随后还会再 stat 一次首个文件，这点开销可以忽略。
+            List<long> sizes = segments.Select(arg => Jvedio.Common.FileHelper.TryGetFileLength(arg.Path)).ToList();
+            long minSize = sizes.Min();
+            long maxSize = sizes.Max();
+            if (minSize <= 0)
+                return (false, new List<string>(), notSubSection); // 拿不到大小（不存在 / 无权限）→ 证据不足
+            if ((double)maxSize / minSize > SUBSECTION_MAX_SIZE_RATIO)
+                return (false, new List<string>(), notSubSection);
+
+            List<string> ordered = segments.OrderBy(arg => arg.Index).Select(arg => arg.Path).ToList();
+            return (true, ordered, otherFolders);
         }
+
+        #endregion
 
         public List<string> GetAllFilesFromFolder(string root, CancellationToken cancellationToken, string pattern = "", Action<string> callBack = null)
         {
@@ -423,8 +584,10 @@ namespace Jvedio
                 string currentFolder = folders.Dequeue();
                 try {
                     string[] filesInCurrent = System.IO.Directory.GetFiles(currentFolder, pattern == string.Empty ? "*.*" : pattern, System.IO.SearchOption.TopDirectoryOnly);
-                    files.AddRange(filesInCurrent);
                     foreach (var file in filesInCurrent) {
+                        if (IsSystemJunk(file))
+                            continue;
+                        files.Add(file);
                         callBack?.Invoke(file);
                     }
                 } catch {
@@ -433,6 +596,8 @@ namespace Jvedio
                 try {
                     string[] foldersInCurrent = System.IO.Directory.GetDirectories(currentFolder, pattern == string.Empty ? "*.*" : pattern, System.IO.SearchOption.TopDirectoryOnly);
                     foreach (string _current in foldersInCurrent) {
+                        if (IsSystemJunk(_current))
+                            continue;
                         folders.Enqueue(_current);
                         callBack?.Invoke(_current);
                     }
@@ -489,15 +654,25 @@ namespace Jvedio
 
                     result.Add(ParseVideo(vID, path));
                 } else {
-                    // 一个 VID 对应多个路径
-                    // 路径个数大于1 才为分段视频
+                    // 一个 VID 对应多个路径，路径个数大于 1 才可能为分段视频
                     (bool isSubSection, List<string> subSectionList, List<string> notSubSection) = (false, new List<string>(), new List<string>());
+                    List<string> independentPaths = new List<string>();
                     try {
-                        (isSubSection, subSectionList, notSubSection) = HandleSubSection(paths);
+                        (isSubSection, subSectionList, notSubSection) = HandleSubSection(paths, out independentPaths);
                     } catch (Exception ex) {
+                        // 判定本身出错时退回「不是分段、各自成条」：宁可多出一条记录，
+                        // 也不把几部片合并成一条（合并会静默丢片）。
                         Logger.Warn("解析分段视频错误");
                         Logger.Error(ex);
+                        independentPaths = new List<string>(paths);
                     }
+
+                    // 「互不相关的独立影片」各自成条：同一个识别码只是文件名里的数字撞车
+                    // （例如库里 DataID=3377 的 4 部录屏被识别成 VIDEO-2022 后被合并）。
+                    // 合并成一条会静默吞掉其余几部（用户几乎不可能发现）；各自成条最多多出一条
+                    // 重复记录，用户看得见、删得掉——所以这里选择不合并。
+                    foreach (string path in independentPaths)
+                        result.Add(ParseVideo(vID, path));
 
                     if (isSubSection) {
                         // 文件大小视为所有文件之和
@@ -506,13 +681,15 @@ namespace Jvedio
                         string firstPath = subSectionList[0];
                         result.Add(ParseVideo(vID, firstPath, subsection, size));
                     } else {
-                        // 重复的视频
-                        // 1、不是分段视频，但是几个视频的识别码一致，检测一下 hash，判断是否重复
-                        // 2、仅导入最大的视频
+                        // 重复的视频：同一部片的不同版本 / 缺号的分段 —— 仅导入最大的视频
+                        List<string> duplicates = notSubSection
+                            .Where(arg => !independentPaths.Any(t => t.Equals(arg, StringComparison.OrdinalIgnoreCase)))
+                            .ToList();
+
                         int maxIndex = 0;
                         long maxLength = 0;
-                        for (int i = 0; i < notSubSection.Count; i++) {
-                            string path = notSubSection[i];
+                        for (int i = 0; i < duplicates.Count; i++) {
+                            string path = duplicates[i];
                             long len = Jvedio.Common.FileHelper.TryGetFileLength(path);
                             if (len > maxLength) {
                                 maxLength = len;
@@ -521,15 +698,15 @@ namespace Jvedio
                         }
 
                         Dictionary<string, NotImportReason> notImportList = new Dictionary<string, NotImportReason>();
-                        for (int i = 0; i < notSubSection.Count; i++) {
-                            string path = notSubSection[i];
+                        for (int i = 0; i < duplicates.Count; i++) {
+                            string path = duplicates[i];
                             if (i == maxIndex)
                                 continue;
                             notImportList.Add(path, NotImportReason.RepetitiveVID);
                         }
 
-                        if (notSubSection.Count > 0)
-                            result.Add(ParseVideo(vID, notSubSection[maxIndex]));
+                        if (duplicates.Count > 0)
+                            result.Add(ParseVideo(vID, duplicates[maxIndex]));
                         sameVideoCallBack?.Invoke(notImportList);
                     }
                 }

@@ -22,6 +22,18 @@ namespace Jvedio.Core.Scan
         private const string DEFAULT_VIDEO_EXT = "3g2,3gp,3gp2,3gpp,amr,amv,asf,avi,bdmv,bik,d2v,divx,drc,dsa,dsm,dss,dsv,evo,f4v,flc,fli,flic,flv,hdmov,ifo,ivf,m1v,m2p,m2t,m2ts,m2v,m4b,m4p,m4v,mkv,mp2v,mp4,mp4v,mpe,mpeg,mpg,mpls,mpv2,mpv4,mov,mts,ogm,ogv,pss,pva,qt,ram,ratdvd,rm,rmm,rmvb,roq,rpm,smil,smk,swf,tp,tpr,ts,vob,vp6,webm,wm,wmp,wmv";
         private const string DEFAULT_IMAGE_EXT = "png,jpg,jpeg,bmp,jpe,ico,gif";
 
+        /// <summary>
+        /// 「同一部片、路径变了」更新 Path 时允许的文件大小偏差（1%）。
+        /// <para>
+        /// 来源：真正的改名 / 移动不改变文件大小，偏差只来自个别容器的重封装或重新拷贝，
+        /// 留 1% 余量足够；而 macOS 的 AppleDouble 垃圾（<c>._xxx.mp4</c>）恒约 4KB，
+        /// 与 11GB 正片相差 6 个数量级。实测主库 35 条记录的 <c>Path</c> 就是这样被 stub 覆盖的：
+        /// 大小还是原片的 11GB，路径却指向 4KB 文件，界面上正常、点播放才炸。
+        /// 所以超出 1% 一律认为是"同名垃圾 / 分段文件"，拒绝覆盖原路径。
+        /// </para>
+        /// </summary>
+        private const double SIZE_GUARD_TOLERANCE_RATIO = 0.01;
+
 
         #region "事件"
 
@@ -122,6 +134,12 @@ namespace Jvedio.Core.Scan
         protected static void LogFileError(string message)
         {
             Jvedio.App.Logger?.Error("[scan] " + message);
+        }
+
+        /// <summary>写一条落盘的警告日志（判定为疑似脏数据、主动放弃更新的分支用）。</summary>
+        protected static void LogFileWarn(string message)
+        {
+            Jvedio.App.Logger?.Warn("[scan] " + message);
         }
 
         /// <summary>
@@ -235,14 +253,22 @@ namespace Jvedio.Core.Scan
                 }, TokenCTS);
 
                 int added = 0;
+                int skippedJunk = 0;
                 foreach (string file in paths) {
+                    // 系统垃圾 / AppleDouble（._xxx.mp4，恒约 4KB）绝不能进待解析清单：
+                    // 否则会被当成影片导入（Size=4096），或把已有记录的 Path 改写成 stub。
+                    // 判定只有一份实现：VideoParser.IsSystemJunk。
+                    if (VideoParser.IsSystemJunk(file)) {
+                        skippedJunk++;
+                        continue;
+                    }
                     if (seen.Add(file)) {
                         FilePaths.Add(file);
                         added++;
                     }
                 }
 
-                LogFile($"目录 {path} 新增文件 {added} 个（累计 {FilePaths.Count}）");
+                LogFile($"目录 {path} 新增文件 {added} 个（累计 {FilePaths.Count}），跳过系统垃圾 {skippedJunk} 个");
                 count++;
                 Progress = (float)Math.Round(((float)count) / total, 4) * 100;
             }
@@ -516,6 +542,23 @@ namespace Jvedio.Core.Scan
             foreach (Video video in vidList) {
                 Video existVideo = existVideos.Where(t => video.VID.Equals(t.VID) && (!video.Path.Equals(t.Path) || !video.SubSection.Equals(t.SubSection))).FirstOrDefault();
                 if (existVideo != null) {
+                    // 大小守卫：只允许"大小几乎不变"的路径改写（真·改名 / 移动）。
+                    // 4KB 的 ._xxx.mp4 与 11GB 正片差 6 个数量级，一旦覆盖，记录就变成
+                    // 「Size 还是 11GB、Path 指向 4KB」的脏数据。既有 Size<=0 时不做比较（按原逻辑更新）。
+                    long existSize = existVideo.Size;
+                    long newSize = video.Size;
+                    if (existSize > 0 && newSize > 0) {
+                        double deviation = (double)Math.Abs(newSize - existSize) / existSize;
+                        if (deviation > SIZE_GUARD_TOLERANCE_RATIO) {
+                            string detail = $"原记录：{existVideo.Path}（{existSize} 字节）{Environment.NewLine}"
+                                + $"本次文件：{video.Path}（{newSize} 字节）{Environment.NewLine}"
+                                + $"大小相差 {deviation * 100:F2}%，超过阈值 {SIZE_GUARD_TOLERANCE_RATIO * 100:F0}%";
+                            Logger.Warning($"疑似同名垃圾/分段文件，未覆盖原路径：{existVideo.Path} → {video.Path}");
+                            LogFileWarn($"疑似同名垃圾/分段文件，未覆盖原路径：{detail.Replace(Environment.NewLine, "；")}");
+                            AddNotImport(video.Path, "疑似同名垃圾/分段文件，未覆盖原路径", detail);
+                            continue;
+                        }
+                    }
                     video.DataID = existVideo.DataID;
                     video.MVID = existVideo.MVID; // 下面使用 videoMapper 更新的时候会使用到
                     video.LastScanDate = Jvedio.Common.DateHelper.Now();
