@@ -1826,6 +1826,16 @@ html {
 .similar-section .section-title { color: #EDEAE6; }
 .similar-section .section-head { padding-top: 0; }
 
+/* 投屏态（播放页已经切成遥控形态）下，相似推荐行禁用。
+   投屏中点相似项只会换掉本机的 <video>，投影仪仍在放旧片——
+   手机和投影仪同时播两部。这里直接不吃点击并置灰；
+   退出投屏时 renderPlayer 重建，setCastChrome(false) 摘掉类即恢复。 */
+.player-meta.cast-mode .similar-section {
+  pointer-events: none;
+  opacity: .35;
+  filter: grayscale(1);
+}
+
 /* 详情页（浅色底）里的相似推荐：深色文字 + 浅色分隔线 */
 .similar-section.similar-light {
   border-top-color: var(--border-soft);
@@ -2849,6 +2859,10 @@ html {
     if (!detailPage.classList.contains('show'))
       return;
 
+    // 详情页关掉了：还在飞的投屏连接作废（见 doCast 的 castToken 判断）。
+    // 否则连接成功的回调会替用户把播放页拉起来——用户根本没要求开。
+    castToken++;
+
     detailPage.classList.remove('show');
     unlockScroll();
 
@@ -3153,6 +3167,9 @@ html {
         // 期间已切到别的片子或关了播放页，这次结果作废
         if (token !== playerToken) return;
         renderPlayer(d);
+        // 服务端说还在投屏（页面重建过）：立刻切成遥控界面。
+        // 否则 renderPlayer 刚建出来的本机 <video> 会和投影仪同时播。
+        if (castCurrent) enterCastMode(castCurrent, d);
       })
       .catch(function (err) {
         if (token !== playerToken) return;
@@ -3866,6 +3883,12 @@ html {
       if (castCleanup) { castCleanup(); castCleanup = null; }
     }
 
+    // 关页即退出投屏界面形态：相似推荐恢复可点。
+    // 同时作废还在飞的投屏连接（见 doCast 的 castToken 判断），
+    // 否则连接成功回调会把这个页重新拉起来。
+    castToken++;
+    setCastChrome(false);
+
     // 先让界面立即响应，再做资源释放。
     // 顺序很重要：某些移动浏览器在释放解码资源时会短暂卡顿，
     // 如果先释放再切界面，用户会看到"点了没反应"。
@@ -3913,6 +3936,25 @@ html {
   var castCurrent = null;    // 当前投屏到的设备名
 
   /**
+   * 投屏连接令牌。
+   *
+   * 发起一次投屏自增一次；用户中途关掉详情页/播放页时也自增，让还在飞的
+   * 连接回调整体作废。没有它的话，回调只能拿「回调时刻的 DOM」反推用户意图：
+   * 用户已经退出去了，播放页却被回调自己拉起来，还顺手改写一条历史。
+   */
+  var castToken = 0;
+
+  /**
+   * 投屏态的界面朝向（相似推荐行是否禁用，见 CSS .player-meta.cast-mode）。
+   *
+   * 进投屏、退出投屏、关播放页三处必须对称，否则「相似推荐不能点」
+   * 会漏到本机播放态上。
+   */
+  function setCastChrome(on) {
+    playerMeta.classList.toggle('cast-mode', !!on);
+  }
+
+  /**
    * 打开投屏面板并搜索设备。
    *
    * 搜索要 2 秒左右，所以先开面板显示「正在搜索」，
@@ -3926,6 +3968,12 @@ html {
   }
 
   function closeCastSheet() {
+    // 已经关掉就不重复解锁，与 closePlayer / closeDetail 的早退保持一致。
+    // 少了这个守卫：连接中先点遮罩关面板，成功后 doCast 又调一次，
+    // unlockScroll 连减两下，锁计数提前归零 —— 播放页在「背景能滚」的状态下打开
+    //（Math.max(0, …) 会把负数掩盖掉，看不出来）。
+    if (!castSheet.classList.contains('show'))
+      return;
     castMask.classList.remove('show');
     castSheet.classList.remove('show');
     unlockScroll();
@@ -3998,6 +4046,13 @@ html {
     var d = currentVideo || currentDetail;
     if (!d) return;
 
+    // 发起时刻的用户意图快照 + 令牌。
+    // 连接要 1s+，期间用户完全可能关掉详情或按返回；回调里若还看当时的 DOM，
+    // 等于拿「回调时刻」反推用户意图——用户没要求开播放页，它自己弹出来了。
+    var myToken = ++castToken;
+    var origin = playerPage.classList.contains('show') ? 'player'
+      : detailPage.classList.contains('show') ? 'detail' : 'list';
+
     castTip.style.display = '';
     castTip.textContent = '正在连接 ' + deviceName + '…';
 
@@ -4011,40 +4066,53 @@ html {
         });
       })
       .then(function (j) {
+        // 中途关掉了详情页/播放页（closeDetail / closePlayer 会自增令牌）：
+        // 这次连接已经作废。面板可能还停在「正在连接…」，一并收掉（顺带解掉它的
+        // 滚动锁）；投影仪那边可能真的开始放了，界面上却没有上下文，主动停掉，
+        // 别留一个控制不了的投影。
+        if (myToken !== castToken) {
+          closeCastSheet();
+          apiFetch(API + '/api/cast/stop', { method: 'POST' }).catch(function () { });
+          return;
+        }
+
         castCurrent = j.device;
         castBtn.classList.add('on');
         closeCastSheet();
 
-        // 从详情页投屏时播放页是关着的，要先把播放页打开，
-        // 否则没有遥控界面可用（用户只能在投影仪那边按遥控器）。
-        if (!playerPage.classList.contains('show')) {
+        if (origin === 'player') {
+          // 播放页本来就开着：直接切成遥控形态，不碰历史
+          enterCastMode(j.device, currentVideo || currentDetail);
+        } else if (origin === 'detail') {
+          // 只有从详情页发起时才需要打开播放页（遥控界面得有地方放）
           var target = currentVideo || currentDetail;
           if (target) {
             // 详情页 z-index(210) 高于播放页(200)，不清掉它的 show
             // 就会盖在遥控界面上面，用户看到的还是详情页。
-            var fromDetail = detailPage.classList.contains('show');
-            if (fromDetail) {
+            if (detailPage.classList.contains('show')) {
               detailPage.classList.remove('show');
               unlockScroll();
             }
 
             enterCastMode(j.device, target);
-            playerPage.classList.add('show');
-            lockScroll();
 
-            // 从详情页进来时替换历史（和 playFromDetail 一致），
-            // 否则返回键要按两次才能回首页。
-            try {
-              if (fromDetail) history.replaceState({ page: 'player' }, '');
-              else history.pushState({ page: 'player' }, '');
-            } catch (e) { /* 忽略 */ }
+            // 播放页可能已经开着（连接期间用户点了「播放」）：那时只换界面，
+            // 不再叠锁、也不再压历史。
+            if (!playerPage.classList.contains('show')) {
+              playerPage.classList.add('show');
+              lockScroll();
+
+              // 从详情页进来时替换历史（和 playFromDetail 一致），
+              // 否则返回键要按两次才能回首页。
+              try { history.replaceState({ page: 'player' }, ''); } catch (e) { /* 忽略 */ }
+            }
           }
-        } else {
-          enterCastMode(j.device, currentVideo || currentDetail);
         }
         toast('已投屏到 ' + j.device);
       })
       .catch(function (err) {
+        // 已取消：别往可能已经关掉的面板上写错误
+        if (myToken !== castToken) return;
         castTip.textContent = '投屏失败：' + err.message;
       });
   }
@@ -4066,6 +4134,9 @@ html {
   function enterCastMode(deviceName, videoData) {
     // 上一次投屏的拖拽监听先解绑，避免重复叠加
     if (castCleanup) { castCleanup(); castCleanup = null; }
+
+    // 相似推荐行禁用：投屏中点它只会换本机播放器，投影仪还在放旧片（双播）
+    setCastChrome(true);
 
     // 记下正在投的片子，停止投屏时用它恢复本机播放
     currentVideo = videoData || currentVideo;
@@ -4339,6 +4410,8 @@ html {
       castBtn.classList.remove('on');
       if (castTimer) { clearInterval(castTimer); castTimer = null; }
       if (castCleanup) { castCleanup(); castCleanup = null; }
+      // 退出投屏界面：相似推荐恢复可点（renderPlayer 重建后仍然可点）
+      setCastChrome(false);
       videoWrap.innerHTML = '';
       var d = currentVideo || currentDetail;
       if (d) renderPlayer(d);
@@ -4377,11 +4450,16 @@ html {
       .then(function (r) { return r.json(); })
       .then(function (s) {
         if (s.casting) {
-          castCurrent = s.device;
+          castCurrent = s.device || castCurrent;
           castBtn.classList.add('on');
-          // 如果播放页正开着且是同一个片子，直接进遥控界面
+          // 以服务端为准标记投屏态，不看本机播放页开没开：
+          // 页面重建时播放页必然是关着的，原来那个
+          // `playerPage.show && currentVideo` 判断在加载瞬间永远为假，
+          // 结果重建后一开播本机 <video> 和投影仪同时播。
+          // 播放页此刻开着（同一次会话内服务端重启）就顺手切进遥控界面；
+          // 没开则交给 openPlayer 成功后再对齐（见那里的 enterCastMode）。
           if (playerPage.classList.contains('show') && currentVideo) {
-            enterCastMode(s.device);
+            enterCastMode(castCurrent);
           }
         } else {
           castCurrent = null;
@@ -4549,10 +4627,7 @@ html {
     if (exitView) {
       state.view = '';
       // 同步按钮高亮，否则数据变了但标签还亮着「我的收藏」
-      var tabs = document.querySelectorAll('.view-tab');
-      Array.prototype.forEach.call(tabs, function (t) {
-        t.classList.toggle('on', (t.dataset.view || '') === '');
-      });
+      syncViewTabs();
     }
 
     // 换了浏览范围就回到列表顶部：
@@ -4581,6 +4656,10 @@ html {
         dbId: state.dbId,
         keyword: state.keyword,
         view: state.view,
+        // 筛选与排序也是「浏览状态」的一部分。只存 page 不存条件的话，
+        // 重建后列表悄悄退回全量，用户只会觉得「筛选怎么没了」。
+        filters: state.filters,
+        sort: state.sort,
         // 列表已加载到第几页。state.page 是「下一页」，减 1 才是已加载的末页；
         // 页面重建后靠它把列表补回同样的页数，而不是从第 1 页重来。
         page: state.mode === 'random' ? 0 : Math.max(0, state.page - 1),
@@ -4588,6 +4667,27 @@ html {
         scrollY: window.scrollY || 0
       }));
     } catch (e) { /* 隐私模式禁用存储时忽略 */ }
+  }
+
+  /**
+   * 恢复筛选条件。
+   *
+   * 只校验形状（非空字符串数组），不校验「值是否还属于当前库」：
+   * 那要等 /api/filters 回来才知道，交给 renderFilters 落地时剔除
+   *（见那里的说明）。这样即使某个分类已经被删掉，也不会崩、也不会
+   * 出现一个面板里看不见却仍在生效的隐形条件。
+   */
+  function restoreFilters(saved) {
+    Object.keys(saved).forEach(function (field) {
+      var vals = saved[field];
+      if (!Array.isArray(vals)) return;
+      var kept = [];
+      for (var i = 0; i < vals.length; i++) {
+        if (typeof vals[i] === 'string' && vals[i] && kept.indexOf(vals[i]) < 0)
+          kept.push(vals[i]);
+      }
+      if (kept.length) state.filters[field] = kept;
+    });
   }
 
   function readListState() {
@@ -4695,14 +4795,27 @@ html {
 
   var viewTabs = document.getElementById('viewTabs');
 
+  /**
+   * 按 state.view 同步标签高亮。
+   *
+   * 抽出来是因为同一份逻辑有三个调用方：点击切换、reset 清视图、
+   * bootApp 恢复视图。复制成三份必然漏掉新增的那一处——
+   * 页面重建后「我的收藏」的数据明明生效了，标签却还亮着「全部」。
+   */
+  function syncViewTabs() {
+    var tabs = document.querySelectorAll('.view-tab');
+    Array.prototype.forEach.call(tabs, function (t) {
+      t.classList.toggle('on', (t.dataset.view || '') === (state.view || ''));
+    });
+  }
+
   viewTabs.addEventListener('click', function (e) {
     var tab = e.target.closest('.view-tab');
     if (!tab) return;
 
-    Array.prototype.forEach.call(viewTabs.children, function (c) { c.classList.remove('on'); });
-    tab.classList.add('on');
-
     state.view = tab.dataset.view || '';
+    syncViewTabs();
+
     state.mode = 'list';
     randomBtn.classList.remove('active');
     // 这里 view 由点击目标决定，不能再让 reset 清掉
@@ -4777,10 +4890,7 @@ html {
     // 这里主动退出视图，标签高亮同步回「全部」。
     if (state.view) {
       state.view = '';
-      var tabs = document.querySelectorAll('.view-tab');
-      Array.prototype.forEach.call(tabs, function (t) {
-        t.classList.toggle('on', (t.dataset.view || '') === '');
-      });
+      syncViewTabs();
     }
 
     grid.innerHTML = '';
@@ -4878,9 +4988,24 @@ html {
   function renderFilters() {
     sheetBody.innerHTML = '';
 
+    var pruned = false;   // 是否有「恢复进来的筛选值已不存在」被剔掉
+
     Object.keys(FILTER_LABELS).forEach(function (key) {
       var list = filtersData[key];
       if (!list || !list.length) return;
+
+      // 恢复进来的筛选值可能属于别的库、或那一项已经被删掉：
+      // 只保留后端**本库**真实存在的值，否则会出现「有筛选在生效、
+      // 面板里却找不到那个 chip」的隐形条件。对照的是完整 list，
+      // 不是下面只渲染的前 30 项——排在第 31 位之后的值也是合法值。
+      if (Array.isArray(state.filters[key])) {
+        var known = {};
+        list.forEach(function (item) { known[item.Name] = 1; });
+        var kept = state.filters[key].filter(function (v) { return known[v]; });
+        if (kept.length !== state.filters[key].length) pruned = true;
+        if (kept.length) state.filters[key] = kept;
+        else delete state.filters[key];
+      }
 
       var group = el('div', 'filter-group');
 
@@ -4917,6 +5042,14 @@ html {
     });
 
     Object.keys(FILTER_LABELS).forEach(updateCounter);
+
+    // 剔掉了已不存在的筛选值：列表是按旧条件拉的，条件变了就重拉一次，
+    // 让「看到的结果」和「面板里亮着的 chip」一致（否则会显示 0 条、
+    // 而面板里一个选中项都没有，用户只会以为是坏了）。
+    if (pruned) {
+      saveListState();
+      reset(false);
+    }
 
     // 渲染后归零滚动位置。
     // 必须放在渲染之后：浏览器会在内容插入时保留/调整滚动位置，
@@ -5088,9 +5221,19 @@ html {
         if (saved.keyword) searchInput.value = saved.keyword;
       }
       if (typeof saved.view === 'string') state.view = saved.view;
+      // 恢复的视图要同步标签，否则数据按收藏/最近播放取了，标签还亮着「全部」
+      syncViewTabs();
+
+      // 筛选/排序同样要恢复，否则重建后条件静默消失、列表变回全量
+      if (saved.filters && typeof saved.filters === 'object') restoreFilters(saved.filters);
+      if (typeof saved.sort === 'string') state.sort = saved.sort;
 
       if (saved.mode === 'random' && saved.randomItems && saved.randomItems.length) {
         state.mode = 'random';
+        // 必须回写到 live state：saveListState 按 state.randomItems 存快照。
+        // 只 render 不赋值的话，滚动触发的那次保存（400ms 防抖）会把快照写成
+        // null，再重建一次就退化成默认列表。
+        state.randomItems = saved.randomItems;
         randomBtn.classList.add('active');
         renderRandomItems(saved.randomItems);
         // 等一帧再滚，否则 grid 还没完成布局，scrollTo 会被裁到 0
@@ -5199,8 +5342,18 @@ html {
       });
   })();
 
+  // 历史「基础条目」打标：把「当前在列表层」写进这一条历史。
+  // 页面重建时浏览器恢复的是重建前那条（可能还写着 {player:id}），
+  // 不归一化的话 popstate 既认不出层级、也分不清「回到列表」和「未知条目」，
+  // 表现就是按一次返回什么都没发生，却已经白掉一条历史。
+  try { history.replaceState({ page: 'list' }, ''); } catch (e) { /* 某些环境禁用 history，忽略 */ }
+
   // 返回键：先关最上层（播放页 > 详情页），不要直接退出网站
-  window.addEventListener('popstate', function () {
+  window.addEventListener('popstate', function (e) {
+    var st = e.state || {};
+
+    // 哪一层开着由 DOM 决定（它才是用户看见的东西）；
+    // 历史条目用来判断「这次返回落到了哪一层」。
     if (playerPage.classList.contains('show')) {
       // 由返回键触发，历史记录已经回退过了，标记一下避免 closePlayer 再次回退
       playerClosingByBack = true;
@@ -5210,6 +5363,12 @@ html {
     if (detailPage.classList.contains('show')) {
       detailClosingByBack = true;
       closeDetail();
+      return;
+    }
+    // 没有层开着，却落到一条声称在播放页/详情页的条目：那是页面重建前的残留，
+    // 把它归一化成列表条目，免得留在一条「说着在播放页」的假条目上。
+    if (st.player != null || st.detail != null) {
+      try { history.replaceState({ page: 'list' }, ''); } catch (err) { /* 忽略 */ }
     }
   });
 
