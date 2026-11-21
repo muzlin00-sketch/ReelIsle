@@ -832,10 +832,10 @@ html {
   background: #14140F;
   display: none;
   flex-direction: column;
-  opacity: 0;
-  transition: opacity .22s;
+  /* 不用 opacity 过渡：移动端对含 <video> 的图层做透明度动画会强制重新合成、
+     每帧重算，是掉帧来源；播放页本就整屏覆盖，淡入没有价值。 */
 }
-.player-page.show { display: flex; opacity: 1; }
+.player-page.show { display: flex; }
 
 .player-head {
   display: flex;
@@ -1319,7 +1319,11 @@ html {
 .vc-played {
   position: absolute;
   left: 0; top: 0; bottom: 0;
-  width: 0;
+  /* 铺满整条轨道，进度靠 transform: scaleX() 表达：
+     改 width 每帧触发 layout，改 transform 只走合成。 */
+  width: 100%;
+  transform: scaleX(0);
+  transform-origin: left center;
   border-radius: 2px;
   background: var(--accent);
 }
@@ -1473,9 +1477,9 @@ html {
   transform: translate(-50%, -6px);
   padding: 9px 18px;
   border-radius: 12px;
+  /* 不要 backdrop-filter：浮层压在 <video> 上，移动端每帧都要重算模糊合成。
+     rgba(0,0,0,.72) 的背景已经足够可读。 */
   background: rgba(0,0,0,.72);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   color: #fff;
   text-align: center;
   opacity: 0;
@@ -2372,6 +2376,78 @@ html {
   // 标记「本次关闭是由返回键触发的」，避免重复回退历史
   var playerClosingByBack = false;
 
+  /* ---------- 全屏状态 ---------- */
+
+  function isFullscreen() {
+    return !!(document.fullscreenElement || document.webkitFullscreenElement);
+  }
+
+  // 退出全屏的幂等守卫：同一 tick 内连点关闭 / 点击与 popstate 叠加只退一次
+  var exitingFullscreen = false;
+
+  // 当前播放器实例的「显示控件」入口（buildControls 里挂上，供全屏校正调用）
+  var playerShowUi = null;
+
+  /**
+   * 退出所有形态的全屏：标准、WebKit、iOS 原生视频全屏。
+   *
+   * 必须在隐藏播放页「之前」同步调用。全屏元素 .video-wrap 在 .player-page 里，
+   * 一旦播放页 display:none，浏览器仍停在全屏态但元素已不可见——表现为黑屏且无响应。
+   *
+   * 不用 await：退出全屏的 Promise 不能阻塞关闭流程，失败也要吞掉。
+   */
+  function exitAllFullscreen(video) {
+    if (exitingFullscreen) return;
+
+    var docFs = isFullscreen();
+    var iosFs = false;
+    try { iosFs = !!(video && video.webkitDisplayingFullscreen); } catch (e) { iosFs = false; }
+    if (!docFs && !iosFs) return;   // 本来就不在全屏：什么都不做，也就不会抛错
+
+    exitingFullscreen = true;
+    setTimeout(function () { exitingFullscreen = false; }, 400);
+
+    if (docFs) {
+      try {
+        if (document.exitFullscreen) {
+          var p = document.exitFullscreen();
+          if (p && typeof p.catch === 'function') p.catch(function () {});
+        } else if (document.webkitExitFullscreen) {
+          document.webkitExitFullscreen();
+        }
+      } catch (e) { /* 不在全屏态或浏览器拒绝，忽略 */ }
+    }
+    if (iosFs) {
+      try { video.webkitExitFullscreen(); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  /**
+   * 全屏状态变化的统一校正（fullscreenchange / webkitfullscreenchange 共用）。
+   *
+   * 除了换按钮图标，还要收拾两种遗留状态：
+   * 1. 播放页已经关了但全屏才释放 -> 补退全屏、复位控件层显隐；
+   * 2. 从全屏回到页面内播放 -> 控件重新显示，否则用户看到的是没有控件的画面。
+   */
+  function onFullscreenChange() {
+    var fs = isFullscreen();
+
+    var fb = videoWrap.querySelector('.vc-btn.full');
+    if (fb) fb.innerHTML = fs ? ICON.exitFull : ICON.full;
+
+    if (!playerPage.classList.contains('show')) {
+      exitAllFullscreen(videoWrap.querySelector('video'));
+      var vc = videoWrap.querySelector('.vc');
+      if (vc) vc.classList.remove('hidden');
+      return;
+    }
+
+    if (!fs && playerShowUi) playerShowUi();
+  }
+
+  document.addEventListener('fullscreenchange', onFullscreenChange);
+  document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+
   /* ---------- 工具 ---------- */
 
   function el(tag, cls, text) {
@@ -3013,7 +3089,7 @@ html {
     var rateBtn = el('button', 'vc-rate', '1.0×');
     rateBtn.type = 'button';
 
-    var fullBtn = el('button', 'vc-btn');
+    var fullBtn = el('button', 'vc-btn full');
     fullBtn.type = 'button';
     fullBtn.innerHTML = ICON.full;
 
@@ -3062,7 +3138,7 @@ html {
       var cur = video.currentTime;
       if (isFinite(dur) && dur > 0) {
         var pct = (cur / dur) * 100;
-        played.style.width = pct + '%';
+        played.style.transform = 'scaleX(' + (pct / 100) + ')';
         thumb.style.left = pct + '%';
       }
       curEl.textContent = fmtTime(cur);
@@ -3321,7 +3397,7 @@ html {
       swipeTip.classList.add('show');
 
       // 预览进度条跟着走
-      played.style.width = (t / video.duration) * 100 + '%';
+      played.style.transform = 'scaleX(' + (t / video.duration) + ')';
       thumb.style.left = (t / video.duration) * 100 + '%';
       curEl.textContent = fmtTime(t);
     }
@@ -3378,15 +3454,11 @@ html {
        注意：手机浏览器自带的「快捷全屏」（地址栏/系统手势那套）和页面自定义控件不兼容，
        那是浏览器行为，页面改不了；页面内的全屏按钮走的就是下面这套，正常。
     */
-    function isFullscreen() {
-      return document.fullscreenElement || document.webkitFullscreenElement;
-    }
-
     fullBtn.addEventListener('click', function (e) {
       e.stopPropagation();
       if (isFullscreen()) {
-        if (document.exitFullscreen) document.exitFullscreen();
-        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+        // 走统一出口：标准 / WebKit / iOS 原生视频全屏一次覆盖
+        exitAllFullscreen(video);
       } else {
         var target = videoWrap;
         if (target.requestFullscreen) target.requestFullscreen();
@@ -3394,10 +3466,7 @@ html {
         else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen(); // iOS 兜底
       }
     });
-
-    document.addEventListener('fullscreenchange', function () {
-      fullBtn.innerHTML = isFullscreen() ? ICON.exitFull : ICON.full;
-    });
+    // 全屏状态变化统一监听在下方 onFullscreenChange（模块级，只注册一次）
 
     /* ---- 控件显隐 ----
        桌面：鼠标在播放器上移动 -> 自动浮现，静止 3.5 秒后淡出
@@ -3446,6 +3515,7 @@ html {
     });
 
     // 初始化
+    playerShowUi = showUi;   // 供全屏状态校正使用（退出全屏后要重新显示控件）
     setPlayIcon();
     updateProgress();
     showUi();
@@ -3469,7 +3539,9 @@ html {
       video.setAttribute('playsinline', '');
       video.setAttribute('webkit-playsinline', '');
       video.setAttribute('x5-playsinline', '');
-      video.preload = 'metadata';
+      // 局域网场景有意用 auto：本机 Web 服务实测 33 MB/s，预取几乎无代价；
+      // metadata 只是省流量，代价是首帧多等一个 RTT、拖动前还要再缓冲一次。
+      video.preload = 'auto';
       video.src = withToken(API + d.StreamUrl);
       video.addEventListener('error', function () {
         var box = el('div', 'player-error');
@@ -3576,6 +3648,14 @@ html {
     if (!playerPage.classList.contains('show'))
       return;
 
+    var video = videoWrap.querySelector('video');
+
+    // ★ 必须在隐藏界面「之前」同步退出全屏。
+    // 全屏元素 .video-wrap 在 .player-page 里面，播放页一旦 display:none，
+    // 浏览器仍停在全屏态但元素不可见 -> 黑屏、点哪都没反应（P0）。
+    // 覆盖标准 / WebKit / iOS 原生视频全屏三种情况，本身幂等、不抛错。
+    exitAllFullscreen(video);
+
     // 退出播放页时若还在投屏，一并停止。
     // 否则投影仪会继续播放，而手机上已经没有任何入口能控制它。
     if (castCurrent) {
@@ -3600,14 +3680,16 @@ html {
 
     // 主动点关闭时，要把 openPlayer 压入的历史记录回退掉，
     // 否则浏览器的返回栈里会残留一条，导致返回键要按两次。
+    // 放进 setTimeout：有些浏览器「退出全屏」本身会消费一条历史记录，
+    // 和 history.back() 挤在同一个 tick 里会互相打架。
     if (!playerClosingByBack) {
-      try {
-        history.back();
-      } catch (e) { /* 忽略 */ }
+      setTimeout(function () {
+        try {
+          history.back();
+        } catch (e) { /* 忽略 */ }
+      }, 0);
     }
     playerClosingByBack = false;
-
-    var video = videoWrap.querySelector('video');
 
     // 用一个宏任务把释放动作推迟到界面重绘之后，
     // 这样即使 releaseVideo 卡顿，界面已经先关掉了。
