@@ -478,6 +478,33 @@ html {
   color: var(--fg-muted);
   font-size: var(--fs-caption);
 }
+
+/* 列表加载失败的明确错误态（网络 / 服务端分开归因，带重试） */
+.list-error {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: var(--sp-6) var(--sp-4);
+  color: var(--fg-muted);
+  font-size: var(--fs-caption);
+  line-height: 1.6;
+}
+.list-error-title {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--fg-primary);
+  margin-bottom: var(--sp-2);
+}
+.list-error-msg { margin: 0 auto; max-width: 30em; }
+.list-error-retry {
+  margin-top: var(--sp-5);
+  padding: 8px var(--sp-6);
+  border-radius: 100px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--fg-primary);
+  font-size: var(--fs-caption);
+  cursor: pointer;
+}
 .spinner {
   width: 22px; height: 22px;
   border: 2px solid var(--border);
@@ -602,6 +629,8 @@ html {
   width: clamp(110px, 30%, 190px);
   flex-shrink: 0;
   aspect-ratio: 735 / 1000;
+  /* 缺图占位（.cover-placeholder 是 absolute）需要定位上下文 */
+  position: relative;
   border-radius: var(--r-md);
   overflow: hidden;
   background: var(--bg-subtle);
@@ -2304,8 +2333,15 @@ html {
   /**
    * 给 URL 附加令牌。
    * 已经有 ?cast= 这类参数时用 & 连接。
+   *
+   * 条目缺字段时 url 可能为 undefined / null / ''：原来直接 url.indexOf() 会抛
+   * "Cannot read properties of undefined (reading 'indexOf')"，把整页卡片渲染打断
+   *（一页 30 张全白、state.page 不推进）。这里对空值原样返回空串，
+   * 由调用方决定是否改用占位图，绝不产生 src="/undefined"。
    */
   function withToken(url) {
+    if (url === null || url === undefined || url === '') return '';
+    url = String(url);
     var t = getToken();
     if (!t) return url;
     return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(t);
@@ -2634,11 +2670,99 @@ html {
     return u;
   }
 
+  /* ---------- 列表失败：有界重试 + 明确错误态 ---------- */
+
+  /**
+   * 失败后的退避间隔（毫秒）。最多重试 2 次，间隔递增。
+   *
+   * 原来「要不要再试一次」是由 restoreListTo 的 step() 决定的：只要 loadPage()
+   * 返回就再调一次，失败时 state.page 不推进 -> 微任务级无限重试
+   *（断网 3.2 秒实测 3296 次请求）。现在只在下面的 attempt() 里显式决定，
+   * 调用方拿到结果就不再自己排下一次。
+   */
+  var RETRY_DELAYS = [600, 1500];
+
+  var listRetryTimer = null;
+  var listRetryResolve = null;
+  // 非空 = 处于「已失败，等用户点重试」的错误态；自动路径据此停手
+  var listError = null;
+
+  /**
+   * 取消排队的重试并清除错误态。
+   * 切库/切视图/搜索/点重试都会走到这里：清定时器，同时把等待中的 promise
+   * 立即放行（否则那条加载链永远悬着）。
+   */
+  function cancelListRetry() {
+    if (listRetryTimer) { clearTimeout(listRetryTimer); listRetryTimer = null; }
+    var release = listRetryResolve;
+    listRetryResolve = null;
+    if (release) release();
+    listError = null;
+  }
+
+  function waitRetry(ms) {
+    return new Promise(function (resolve) {
+      listRetryResolve = resolve;
+      listRetryTimer = setTimeout(function () {
+        listRetryTimer = null;
+        listRetryResolve = null;
+        resolve();
+      }, ms);
+    });
+  }
+
+  /** 把一次失败归因成「网络」还是「服务端」，文案要能指向具体原因。 */
+  function failInfo(err) {
+    if (err && err.httpStatus) {
+      return {
+        kind: 'server',
+        status: err.httpStatus,
+        message: 'HTTP ' + err.httpStatus
+      };
+    }
+    return {
+      kind: 'network',
+      message: (err && err.message) || '请求发不出去'
+    };
+  }
+
+  function renderListError(info, clearGrid) {
+    if (clearGrid) {
+      grid.innerHTML = '';
+    } else {
+      var old = grid.querySelector('.list-error');
+      if (old) old.parentNode.removeChild(old);
+    }
+
+    var box = el('div', 'list-error');
+
+    box.appendChild(el('div', 'list-error-title',
+      info.kind === 'network' ? '网络连接失败' : '服务端错误'));
+    box.appendChild(el('div', 'list-error-msg',
+      info.kind === 'network'
+        ? '连不上服务器（' + info.message + '）。请确认手机和电脑连的是同一个 WiFi，且电脑上的 Jvedio 还在运行。'
+        : '服务器处理失败（' + info.message + '）。可能是数据库被占用或服务正在重启，稍后重试。'));
+
+    var btn = el('button', 'list-error-retry', '重试');
+    btn.type = 'button';
+    btn.addEventListener('click', function () {
+      // 重试是显式用户操作：清错误态后重新拉「当前页」（state.page 未推进）
+      if (box.parentNode) box.parentNode.removeChild(box);
+      cancelListRetry();
+      loadPage();
+    });
+    box.appendChild(btn);
+    grid.appendChild(box);
+  }
+
   function loadPage() {
     // 随机推荐不是分页列表：滚动触发（含 IntersectionObserver）一律不生效，
     // 否则用户往下滚，随机结果会被普通列表第 1 页顶掉。
-    if (state.mode === 'random') return;
-    if (state.loading || state.done) return;
+    if (state.mode === 'random') return null;
+    // 错误态未解除：自动路径（滚动/观察器/恢复流程）一律不再拉。
+    // 只有「重试」按钮会先 cancelListRetry() 再进来，所以不会自己复活。
+    if (listError) return null;
+    if (state.loading || state.done) return null;
 
     // 捕获本次请求的令牌与页码。回调里不能再看 state.page——它可能已被
     // 新请求推进过，「漏一页 / 混页 / 同页重复」都是这么来的。
@@ -2653,61 +2777,139 @@ html {
       grid.appendChild(el('div', 'loading', '')).innerHTML = '<div class="spinner"></div>加载中…';
     }
 
-    return apiFetch(buildUrl())
-      .then(function (r) {
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        return r.json();
-      })
-      .then(function (data) {
-        // 期间切了库 / 改了搜索词 / 应用了筛选：这次结果作废，
-        // 令牌变了就说明它已经不是「当前那一份」列表。
-        if (myToken !== listToken) return;
+    function applyData(data) {
+      // 期间切了库 / 改了搜索词 / 应用了筛选：这次结果作废，
+      // 令牌变了就说明它已经不是「当前那一份」列表。
+      if (myToken !== listToken) return;
 
-        // 服务端分页溢出时可能回一份别的页：宁可丢弃，也不能把两页混在一起。
-        if (typeof data.Page === 'number' && data.Page !== myPage) return;
+      // 服务端分页溢出时可能回一份别的页：宁可丢弃，也不能把两页混在一起。
+      if (typeof data.Page === 'number' && data.Page !== myPage) return;
 
-        if (myPage === 1) grid.innerHTML = '';
+      if (myPage === 1) grid.innerHTML = '';
 
-        state.totalPages = data.TotalPages || 1;
-        state.totalCount = data.TotalCount || 0;
-        countBadge.textContent = state.totalCount.toLocaleString() + ' 部';
+      state.totalPages = data.TotalPages || 1;
+      state.totalCount = data.TotalCount || 0;
+      countBadge.textContent = state.totalCount.toLocaleString() + ' 部';
 
-        var items = data.Items || [];
-        if (items.length === 0 && myPage === 1) {
-          grid.appendChild(el('div', 'empty', '没有找到内容'));
-        } else {
-          items.forEach(function (item) { grid.appendChild(renderCard(item)); });
-          // 追加完成之后再判定上限（随机模式不经过 loadPage，24 张一次性渲染）
-          trimCards();
+      var items = data.Items || [];
+      if (items.length === 0 && myPage === 1) {
+        grid.appendChild(el('div', 'empty', '没有找到内容'));
+      } else {
+        // 单条坏数据只跳过这一条：原来 forEach(renderCard) 里任何一条抛错
+        // 都会中断整页渲染（0 张卡 + page 不推进 + 重试链 = P0 死循环）。
+        var shown = 0;
+        items.forEach(function (item) {
+          var card = safeRenderCard(item);
+          if (card) { grid.appendChild(card); shown++; }
+        });
+        if (!shown && items.length) {
+          grid.appendChild(el('div', 'empty', '本页数据异常，已跳过'));
         }
+        // 追加完成之后再判定上限（随机模式不经过 loadPage，24 张一次性渲染）
+        trimCards();
+      }
 
-        if (myPage >= state.totalPages) {
-          state.done = true;
-          if (items.length > 0) grid.appendChild(el('div', 'empty', '已经到底了'));
-        } else {
-          state.page = myPage + 1;
-        }
-        saveListState();
-      })
-      .catch(function (err) {
-        if (myToken !== listToken) return;
-        if (myPage === 1) {
-          grid.innerHTML = '';
-          grid.appendChild(el('div', 'empty', '加载失败：' + err.message));
-        }
-      })
-      .then(function () {
-        // 已被 reset() 作废的请求不许碰 loading 与进度条：
-        // 那时它们已经归新一轮请求管了。
-        if (myToken !== listToken) return;
-        state.loading = false;
-        showProgress(false);
-      });
+      if (myPage >= state.totalPages) {
+        state.done = true;
+        if (items.length > 0) grid.appendChild(el('div', 'empty', '已经到底了'));
+      } else {
+        state.page = myPage + 1;
+      }
+      saveListState();
+    }
+
+    /**
+     * 一次真正发请求的尝试 + 有界重试。
+     *
+     * 返回 Promise<{ok:true} | {ok:false, kind?, stale?}>。resolve 而绝不 reject：
+     * 调用方（restoreListTo 的 step 等）靠这个结果显式判断要不要继续，
+     * 不再用「page 有没有推进」这种隐式条件反推成败。
+     */
+    function attempt(n) {
+      return apiFetch(buildUrl())
+        .then(function (r) {
+          if (!r.ok) {
+            var e = new Error('HTTP ' + r.status);
+            e.httpStatus = r.status;      // 让 catch 能区分 5xx/4xx 与断网
+            throw e;
+          }
+          return r.json();
+        })
+        .then(function (data) {
+          try {
+            applyData(data);
+          } catch (e) {
+            // 数据形状异常：重试也没用，直接落错误态并停住
+            console.warn('[jvedio] 列表渲染失败', e);
+            listError = { kind: 'server', status: 0, message: '渲染失败：' + (e.message || e) };
+            renderListError(listError, myPage === 1);
+            return { ok: false, kind: 'server' };
+          }
+          return { ok: true };
+        })
+        .catch(function (err) {
+          if (myToken !== listToken) return { ok: false, stale: true };
+          if (n < RETRY_DELAYS.length) {
+            return waitRetry(RETRY_DELAYS[n]).then(function () {
+              // 等待期间用户切了库/搜索/点重试：令牌变了就放弃，不再发请求
+              if (myToken !== listToken || listError) return { ok: false, stale: true };
+              return attempt(n + 1);
+            });
+          }
+          var info = failInfo(err);
+          listError = info;
+          renderListError(info, myPage === 1);
+          // 留下可归因的日志：用户报「打不开」时能从控制台直接看出是断网还是 5xx
+          console.error('[jvedio] 列表加载失败（' + (info.kind === 'network' ? '网络错误' : '服务端错误') +
+            (info.status ? ' HTTP ' + info.status : '') + '）：' + info.message);
+          return { ok: false, kind: info.kind, status: info.status };
+        });
+    }
+
+    return attempt(0).then(function (res) {
+      // 已被 reset() 作废的请求不许碰 loading 与进度条：
+      // 那时它们已经归新一轮请求管了。
+      if (myToken !== listToken) return res;
+      state.loading = false;
+      showProgress(false);
+      return res;
+    });
   }
 
   /* ---------- 卡片渲染 ---------- */
 
+  /**
+   * 封面缺图/坏图占位（内联 SVG，不再产生一次 404 请求）。
+   * 卡片与详情页共用：两处原来各写一份，详情页那份漏了「大图小图都空」。
+   */
+  function showCoverPlaceholder(box, img) {
+    box.classList.add('ready');
+    if (img) img.style.display = 'none';
+    if (box.querySelector('.cover-placeholder')) return;
+    var ph = el('div', 'cover-placeholder');
+    ph.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">' +
+      '<rect x="3" y="4" width="18" height="16" rx="2"/>' +
+      '<circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-4 4-2-2-4 4"/></svg>';
+    box.appendChild(ph);
+  }
+
+  /**
+   * 渲染一张卡片，坏数据只跳过这一条。
+   *
+   * 原来 items.forEach(renderCard) 里任何一条抛错都会让整页 30 张全不渲染，
+   * state.page 也不推进，再叠上恢复链就是「0 卡 + 无限重试」。
+   */
+  function safeRenderCard(item) {
+    try {
+      return renderCard(item || {});
+    } catch (e) {
+      console.warn('[jvedio] 跳过一条渲染失败的卡片', item && item.DataID, e);
+      return null;
+    }
+  }
+
   function renderCard(item) {
+    item = item || {};
     var card = el('div', 'card');
     card.dataset.id = item.DataID;
 
@@ -2717,22 +2919,19 @@ html {
     img.loading = 'lazy';
     img.decoding = 'async';
     img.alt = item.VID || '';
-    img.src = withToken(item.SmallImageUrl || item.BigImageUrl);
+    // 缺 SmallImageUrl/BigImageUrl 时 withToken 返回 ''：不设 src，直接占位。
+    // 设 src='' 会让部分浏览器把当前页地址当图片再请求一次。
+    var coverUrl = withToken(item.SmallImageUrl || item.BigImageUrl);
     img.addEventListener('load', function () {
       img.classList.add('loaded');
       cover.classList.add('ready');
     });
     img.addEventListener('error', function () {
       // 短片等记录本来就没有封面图，显示占位而不是留白。
-      // 用内联 SVG 而非外链，避免再产生一次 404。
-      cover.classList.add('ready');
-      img.style.display = 'none';
-      var ph = el('div', 'cover-placeholder');
-      ph.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">' +
-        '<rect x="3" y="4" width="18" height="16" rx="2"/>' +
-        '<circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-4 4-2-2-4 4"/></svg>';
-      cover.appendChild(ph);
+      showCoverPlaceholder(cover, img);
     });
+    if (coverUrl) img.src = coverUrl;
+    else showCoverPlaceholder(cover, img);
     cover.appendChild(img);
 
     if (item.Tags && item.Tags.length) {
@@ -2745,7 +2944,8 @@ html {
 
     // 显示名称：有识别码用识别码，否则退回标题，再否则用文件名。
     // 短片（文件名含中文的普通视频）没有识别码，直接显示"未知编号"没有意义。
-    var primary = item.VID || item.Title || fileNameOf(item.FileName) || ('#' + item.DataID);
+    var primary = item.VID || item.Title || fileNameOf(item.FileName) ||
+      (item.DataID != null ? '#' + item.DataID : '未知条目');
     var vidEl = el('div', 'card-vid', primary);
     // 有识别码时用等宽字体（形成对齐的列）；退回标题时用正常字体
     if (!item.VID) vidEl.classList.add('is-text');
@@ -2934,11 +3134,20 @@ html {
     var coverImg = document.createElement('img');
     coverImg.loading = 'eager';
     coverImg.alt = d.VID || '';
-    coverImg.src = withToken(d.BigImageUrl || d.SmallImageUrl);
+    var bigUrl = withToken(d.BigImageUrl);
+    var smallUrl = withToken(d.SmallImageUrl);
     coverImg.addEventListener('error', function () {
-      // 大图缺失时退回小图
-      if (coverImg.src.indexOf('/image/big/') >= 0) coverImg.src = withToken(d.SmallImageUrl);
+      // 大图缺失/坏图时退回小图；两级都空（或小图也坏）就占位，
+      // 不能让 src 变成 undefined（会去请求 /undefined）。
+      if (smallUrl && coverImg.getAttribute('src') !== smallUrl) {
+        coverImg.setAttribute('src', smallUrl);
+        return;
+      }
+      showCoverPlaceholder(coverBox, coverImg);
     });
+    if (bigUrl) coverImg.src = bigUrl;
+    else if (smallUrl) coverImg.src = smallUrl;
+    else showCoverPlaceholder(coverBox, coverImg);
     coverBox.appendChild(coverImg);
     hero.appendChild(coverBox);
 
@@ -2964,7 +3173,7 @@ html {
     // 播放量 / 评分
     var statLine = el('div', 'detail-meta-line');
     if (d.ViewCount) statLine.appendChild(el('span', null, '观看 ' + d.ViewCount + ' 次'));
-    if (d.Grade > 0) statLine.appendChild(el('span', null, '我的评分 ' + d.Grade.toFixed(1) + ' 星'));
+    if (Number(d.Grade) > 0) statLine.appendChild(el('span', null, '我的评分 ' + Number(d.Grade).toFixed(1) + ' 星'));
     if (statLine.children.length) heroInfo.appendChild(statLine);
 
     hero.appendChild(heroInfo);
@@ -3010,7 +3219,7 @@ html {
     }
 
     /* ---------- 类别 ---------- */
-    if (d.Genres && d.Genres.length) {
+    if (Array.isArray(d.Genres) && d.Genres.length) {
       var gsec = el('div', 'detail-section');
       gsec.appendChild(el('div', 'detail-section-title', '类别'));
       var gwrap = el('div', 'detail-chips');
@@ -3020,7 +3229,7 @@ html {
     }
 
     /* ---------- 标签 ---------- */
-    if (d.Tags && d.Tags.length) {
+    if (Array.isArray(d.Tags) && d.Tags.length) {
       var tsec = el('div', 'detail-section');
       tsec.appendChild(el('div', 'detail-section-title', '标签'));
       var twrap = el('div', 'detail-chips');
@@ -3030,17 +3239,23 @@ html {
     }
 
     /* ---------- 演员 ---------- */
-    if (d.ActorList && d.ActorList.length) {
+    if (Array.isArray(d.ActorList) && d.ActorList.length) {
       var asec = el('div', 'detail-section');
       asec.appendChild(el('div', 'detail-section-title', '演员'));
       var awrap = el('div', 'detail-actors');
       d.ActorList.forEach(function (a) {
+        a = a || {};
         var box = el('div', 'detail-actor');
         var img = document.createElement('img');
         img.loading = 'lazy';
         img.alt = a.ActorName || '';
-        img.src = withToken(a.ImageUrl);
-        img.addEventListener('error', function () { img.style.visibility = 'hidden'; });
+        var actorUrl = withToken(a.ImageUrl);
+        if (actorUrl) {
+          img.src = actorUrl;
+          img.addEventListener('error', function () { img.style.visibility = 'hidden'; });
+        } else {
+          img.style.visibility = 'hidden';   // 没有头像就留空位，不请求 /undefined
+        }
         box.appendChild(img);
         box.appendChild(el('div', 'detail-actor-name', a.ActorName || ''));
         awrap.appendChild(box);
@@ -3050,7 +3265,7 @@ html {
     }
 
     /* ---------- 内容截图 ---------- */
-    if (d.PreviewImageUrls && d.PreviewImageUrls.length) {
+    if (Array.isArray(d.PreviewImageUrls) && d.PreviewImageUrls.length) {
       var ssec = el('div', 'detail-section');
       ssec.appendChild(el('div', 'detail-section-title', '内容截图'));
       var shots = el('div', 'detail-shots');
@@ -3059,7 +3274,15 @@ html {
         var img = document.createElement('img');
         img.loading = 'lazy';
         img.alt = '';
-        img.src = withToken(url);
+        var shotUrl = withToken(url);
+        if (!shotUrl) {
+          // 数组里混进空值：隐藏这一格，不请求 /undefined
+          shot.classList.add('failed');
+          shot.appendChild(img);
+          shots.appendChild(shot);
+          return;
+        }
+        img.src = shotUrl;
         // 加载完成前保持灰底；失败就整块隐藏，避免留下一排空白方块
         img.addEventListener('load', function () { shot.classList.add('ok'); });
         img.addEventListener('error', function () { shot.classList.add('failed'); });
@@ -3735,12 +3958,19 @@ html {
 
   function renderPlayer(d) {
     currentVideo = d;
-    playerVid.textContent = d.VID || d.Title || fileNameOf(d.FileName) || ('#' + d.DataID);
+    playerVid.textContent = d.VID || d.Title || fileNameOf(d.FileName) ||
+      (d.DataID != null ? '#' + d.DataID : '未知条目');
+
+    // 播放地址缺失时 API + undefined 会拼成 "/undefined" 打到服务端：
+    // 这里先判空，缺地址直接给可读的错误，不产生无效请求。
+    var streamUrl = d.StreamUrl ? withToken(API + d.StreamUrl) : '';
 
     // 播放器
     videoWrap.innerHTML = '';
     if (!d.Playable) {
       videoWrap.appendChild(el('div', 'player-error', '文件不存在或无法访问'));
+    } else if (!streamUrl) {
+      videoWrap.appendChild(el('div', 'player-error', '这条记录没有播放地址'));
     } else {
       var video = document.createElement('video');
       // 关键：不启用原生 controls，改用自写控件层。
@@ -3754,7 +3984,7 @@ html {
       // 局域网场景有意用 auto：本机 Web 服务实测 33 MB/s，预取几乎无代价；
       // metadata 只是省流量，代价是首帧多等一个 RTT、拖动前还要再缓冲一次。
       video.preload = 'auto';
-      video.src = withToken(API + d.StreamUrl);
+      video.src = streamUrl;
       function onVideoError() {
         var box = el('div', 'player-error');
         box.innerHTML = '这个格式浏览器可能不支持。<br>如果是 .wmv / .avi 等格式，需要服务端转码。';
@@ -3787,12 +4017,12 @@ html {
     if (d.Studio) row.appendChild(el('span', 'meta-chip', d.Studio));
     playerMeta.appendChild(row);
 
-    if (d.Actors && d.Actors.length) {
+    if (Array.isArray(d.Actors) && d.Actors.length) {
       var ar = el('div', 'meta-row');
       d.Actors.forEach(function (a) { ar.appendChild(el('span', 'meta-chip', a)); });
       playerMeta.appendChild(ar);
     }
-    if (d.Genres && d.Genres.length) {
+    if (Array.isArray(d.Genres) && d.Genres.length) {
       var gr = el('div', 'meta-row');
       d.Genres.slice(0, 8).forEach(function (g) { gr.appendChild(el('span', 'meta-chip', g)); });
       playerMeta.appendChild(gr);
@@ -3817,15 +4047,25 @@ html {
     var starRow = el('div', 'star-row');
     var ratingText = el('span', 'rating-text');
 
-    var current = d.Grade || 0;
+    // Grade 可能是字符串（服务端偶尔给 "4.0"）：先归一成数字，
+    // 否则下面的 toFixed 会抛 "grade.toFixed is not a function"。
+    var current = Number(d.Grade) || 0;
 
     function paint(grade) {
+      grade = Number(grade) || 0;
       current = grade;
       Array.prototype.forEach.call(starRow.querySelectorAll('.star'), function (s, i) {
         s.classList.toggle('on', grade >= i + 1);
       });
       ratingText.textContent = grade > 0 ? grade.toFixed(1) + ' 星' : '未评分';
-      favBtn.classList.toggle('on', grade > 0);
+      if (favBtn) {
+        // 高亮按 grade > 0 显示（服务端「收藏」视图的判据就是它）
+        favBtn.classList.toggle('on', grade > 0);
+        var lb = favBtn.querySelector('span');
+        if (lb) lb.textContent = grade > 0 ? '已收藏' : '收藏';
+        // 文案不能让用户以为「再点一下取消收藏」：取消是点星清零
+        favBtn.title = grade > 0 ? '已收藏（取消收藏请把星级点到 0）' : '收藏（打 5 星）';
+      }
     }
 
     for (var i = 1; i <= 5; i++) {
@@ -3847,8 +4087,15 @@ html {
     favBtn.type = 'button';
     favBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 21s-8-5.1-8-11a4.6 4.6 0 018-3 4.6 4.6 0 018 3c0 5.9-8 11-8 11z"/></svg><span>收藏</span>';
     favBtn.addEventListener('click', function () {
-      var next = current > 0 ? 0 : 5;   // 未收藏则打满 5 星，已收藏则取消
-      setGrade(d.DataID, next, paint);
+      // 「收藏」不再清分。
+      // 服务端没有独立收藏字段，「收藏」视图的判据就是 Grade > 0；
+      // 原来的 current > 0 ? 0 : 5 会让「已有 4 星 -> 点收藏 -> 再点一下」
+      // 把 4 星评分静默清零，且不可撤销。所以有评分时只提示、不动数据。
+      if (current > 0) {
+        toast('已收藏（' + current.toFixed(1) + ' 星）。想取消收藏，把星级点到 0 即可。');
+        return;
+      }
+      setGrade(d.DataID, 5, paint);   // 未评分 -> 打满 5 星，进收藏视图
     });
 
     paint(current);
@@ -4586,7 +4833,11 @@ html {
           state.dbId = parseInt(chip.dataset.db, 10) || 0;
           // 筛选选项也是按库取的：面板正开着就立刻换成本库的选项；
           // 没开着则留到下次打开时按 dbId 不匹配重拉（见 openSheet）。
-          if (filterSheet.classList.contains('show')) loadFilters();
+          if (filterSheet.classList.contains('show')) {
+            // 换库了，草稿要跟已提交条件重新对齐（旧库里勾的值多半已不存在）
+            draftFilters = cloneFilters(state.filters);
+            loadFilters();
+          }
           // 切库 = 换了浏览范围，退出「收藏/最近播放」视图
           reset(true);
         });
@@ -4608,6 +4859,9 @@ html {
    * 要 exitView=true；而点击视图标签本身时，view 由点击目标决定。
    */
   function reset(exitView) {
+    // 取消排队中的重试并清掉错误态：用户已经换了浏览范围/点了重试，
+    // 旧的失败链必须整条作废，否则退避定时器醒来会拿新令牌去拉旧条件。
+    cancelListRetry();
     // 先作废还在飞的旧列表请求，再清 loading 并发新的第 1 页。
     // 只清 loading 而不作废旧回调，旧响应照样会盖到新列表上。
     listToken++;
@@ -4732,12 +4986,23 @@ html {
 
     function step() {
       if (myToken !== listToken) return;      // 已被 reset() 作废，别再用旧页数拉数据
+      if (listError) return;                  // 已落错误态：等用户点「重试」，不再自己排下一轮
       // state.page 是「下一页」：state.page > targetPage 说明已经补齐了
       if (state.done || state.page > targetPage) { finish(); return; }
       var p = loadPage();
-      if (p) { p.then(step, step); return; }
-      // 返回 undefined 说明有别的路径正在拉同一页（无限滚动观察器抢跑）：
-      // 等它结束再继续；但设上限，不能因为状态异常无限等下去。
+      if (p) {
+        // 显式判断结果再决定要不要继续：失败（含内部重试全部失败）就终止整条恢复链。
+        // 原写法 p.then(step, step) 不管成败都排下一次，失败时 state.page 不推进，
+        // 于是变成微任务级无限重试（断网 3.2s / 3296 次请求的根因）。
+        p.then(function (res) {
+          if (myToken !== listToken) return;
+          if (!res || !res.ok) return;        // 失败 -> 停
+          step();
+        });
+        return;
+      }
+      // 返回 null：有别的路径正在拉同一页（无限滚动观察器抢跑）/ 正在退避重试 /
+      // 已进入错误态。等它结束再继续；设上限，不因状态异常无限等下去。
       if (++tries > 150) { finish(); return; }
       setTimeout(step, 100);
     }
@@ -4747,14 +5012,38 @@ html {
 
   // 搜索防抖
   var searchTimer = null;
-  searchInput.addEventListener('input', function () {
+  // 中文输入法组词中：此时的 input 事件带的是拼音（nihao），不能拿去搜
+  var searchComposing = false;
+
+  function scheduleSearch() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(function () {
-      state.keyword = searchInput.value.trim();
+      var kw = searchInput.value.trim();
+      // 词没变就不重载：组词/回车等重复触发不该白拉一次列表
+      if (kw === state.keyword) return;
+      state.keyword = kw;
       // 搜索是全局的，退出「收藏/最近播放」视图，
       // 否则会出现「在收藏里搜不到、但内容其实存在」的困惑
       reset(true);
     }, 350);
+  }
+
+  searchInput.addEventListener('compositionstart', function () {
+    searchComposing = true;
+    clearTimeout(searchTimer);    // 组词开始就取消上一次待发的搜索
+  });
+
+  searchInput.addEventListener('compositionend', function () {
+    searchComposing = false;
+    // 上屏后按正常防抖再搜一次（后续那次 input 事件会重复排一次，防抖会合并）
+    scheduleSearch();
+  });
+
+  searchInput.addEventListener('input', function (e) {
+    // 组词期间不搜；e.isComposing 兜住部分安卓 WebView 不派发 compositionstart
+    // 的情况（compositionend 之后那次 input 的 isComposing 已是 false）。
+    if (searchComposing || (e && e.isComposing)) return;
+    scheduleSearch();
   });
 
   /* ---------- 无限滚动 ---------- */
@@ -4834,12 +5123,20 @@ html {
   }
 
   function setGrade(dataId, grade, onDone) {
+    if (dataId == null) return;
     postJson(API + '/api/rate/' + dataId + '?grade=' + grade)
       .then(function () { if (onDone) onDone(grade); })
-      .catch(function (err) { alert('操作失败：' + err.message); });
+      .catch(function (err) {
+        // 原来用 alert：阻塞、打断操作，手机上还会打乱滚动位置。
+        // 改成项目已有的 toast，并把原因（网络 / 服务端）带出来。
+        var msg = (err && err.message) || '网络错误';
+        var why = msg.indexOf('HTTP ') === 0 ? '服务端错误（' + msg + '）' : msg;
+        toast('评分失败：' + why + '，' + grade + ' 星未保存，请稍后重试');
+      });
   }
 
   function markWatched(dataId) {
+    if (dataId == null) return;   // 缺 DataID 时别去请求 /api/watched/undefined
     postJson(API + '/api/watched/' + dataId).catch(function () {
       // 记录观看失败不影响播放
     });
@@ -4872,7 +5169,11 @@ html {
     if (!items.length) {
       grid.appendChild(el('div', 'empty', '没有可推荐的内容'));
     } else {
-      items.forEach(function (item) { grid.appendChild(renderCard(item)); });
+      // 同 loadPage：单条坏数据只跳过这一条，不能整批随机结果都不渲染
+      items.forEach(function (item) {
+        var card = safeRenderCard(item);
+        if (card) grid.appendChild(card);
+      });
     }
     countBadge.textContent = items.length + ' 部';
   }
@@ -4951,7 +5252,34 @@ html {
   // 切库后它和 state.dbId 不相等，据此判断要不要重新拉，而不是永久缓存。
   var filtersDataDbId = null;
 
+  /**
+   * 筛选草稿。
+   *
+   * 面板里的勾选先落在草稿上；点「查看结果」才提交到 state.filters 并重载，
+   * 点遮罩/返回直接关面板则整份丢弃。
+   *
+   * 原来 toggleFilter 一改就写 state.filters，而 closeSheet 只做隐藏、不回滚：
+   * 「条件已生效、列表没重载」，再下滑时第 N 页按新条件拉、接在旧结果后面，
+   * 混页且总数对不上。
+   */
+  var draftFilters = null;
+
+  function cloneFilters(src) {
+    var out = {};
+    Object.keys(src || {}).forEach(function (k) {
+      if (Array.isArray(src[k]) && src[k].length) out[k] = src[k].slice();
+    });
+    return out;
+  }
+
+  // 面板打开时读草稿，关闭时（draftFilters 为 null）读已提交条件
+  function activeFilters() {
+    return draftFilters || state.filters;
+  }
+
   function openSheet() {
+    // 每次打开都在「已提交条件」的副本上编辑：不改到 state.filters
+    draftFilters = cloneFilters(state.filters);
     sheetMask.classList.add('show');
     filterSheet.classList.add('show');
     filterBtn.classList.add('active');
@@ -4963,10 +5291,14 @@ html {
     // 没有数据、或数据来自别的库（切过库）都要重新拉，
     // 否则面板里显示的还是上一个库的分类/演员。
     if (!filtersData || filtersDataDbId !== state.dbId) loadFilters();
-    else sheetBody.scrollTop = 0;
+    // 已有数据也要重绘：chip 的选中态/已选计数必须跟着刚复位的草稿走，
+    // 否则上次丢弃草稿后残留的 .on 会让面板「看起来还勾着」。
+    else renderFilters();
   }
 
   function closeSheet() {
+    // 没点「查看结果」：草稿整份丢弃，已提交条件与列表保持原样
+    draftFilters = null;
     sheetMask.classList.remove('show');
     filterSheet.classList.remove('show');
     filterBtn.classList.remove('active');
@@ -5011,13 +5343,25 @@ html {
       // 这段必须放在「本组为空就不渲染」之前：某个库一个文件夹都没有时，
       // 恢复出来的 folders 若还挂在 state.filters 上，列表会被一个
       // 面板里根本看不见的条件筛成 0 条。
-      if (Array.isArray(state.filters[key])) {
+      if (Array.isArray(state.filters[key]) ||
+          (draftFilters && Array.isArray(draftFilters[key]))) {
         var known = {};
         (list || []).forEach(function (item) { known[item.Name] = 1; });
-        var kept = state.filters[key].filter(function (v) { return known[v]; });
-        if (kept.length !== state.filters[key].length) pruned = true;
-        if (kept.length) state.filters[key] = kept;
-        else delete state.filters[key];
+
+        if (Array.isArray(state.filters[key])) {
+          var kept = state.filters[key].filter(function (v) { return known[v]; });
+          if (kept.length !== state.filters[key].length) pruned = true;
+          if (kept.length) state.filters[key] = kept;
+          else delete state.filters[key];
+        }
+
+        // 草稿是打开面板时的快照，同样要剔除；否则会出现
+        // 「面板里看不到、点查看结果后却生效」的隐形条件。
+        if (draftFilters && Array.isArray(draftFilters[key])) {
+          var keptDraft = draftFilters[key].filter(function (v) { return known[v]; });
+          if (keptDraft.length) draftFilters[key] = keptDraft;
+          else delete draftFilters[key];
+        }
       }
 
       // 没有取值就不渲染这一组（空库 / 该库没有分类文件夹时不留空组）
@@ -5076,23 +5420,25 @@ html {
   }
 
   function isSelected(field, value) {
-    var arr = state.filters[field];
+    var arr = activeFilters()[field];
     return !!(arr && arr.indexOf(value) >= 0);
   }
 
   function toggleFilter(field, value) {
-    if (!state.filters[field]) state.filters[field] = [];
-    var arr = state.filters[field];
+    // 面板打开时改草稿；关闭时（草稿为 null）才落到已提交条件上
+    var bag = activeFilters();
+    if (!bag[field]) bag[field] = [];
+    var arr = bag[field];
     var i = arr.indexOf(value);
     if (i >= 0) arr.splice(i, 1);
     else arr.push(value);
-    if (!arr.length) delete state.filters[field];
+    if (!arr.length) delete bag[field];
   }
 
   function updateCounter(field) {
     var el2 = sheetBody.querySelector('.sel-count[data-for="' + field + '"]');
     if (!el2) return;
-    var n = (state.filters[field] || []).length;
+    var n = (activeFilters()[field] || []).length;   // 计数跟着草稿走
     el2.textContent = n > 0 ? n : '';
   }
 
@@ -5100,17 +5446,19 @@ html {
   sheetMask.addEventListener('click', closeSheet);
 
   sheetReset.addEventListener('click', function () {
-    state.filters = {};
+    // 草稿语义：重置只清草稿里的勾选。
+    // 不能动 state.filters、更不能 reset(true) —— 原实现会顺手把视图
+    // 从「收藏/最近播放」切回「全部」，而用户此时可能只是想重新勾。
+    draftFilters = {};
     sheetBody.querySelectorAll('.chip.on').forEach(function (c) { c.classList.remove('on'); });
     Object.keys(FILTER_LABELS).forEach(updateCounter);
-    // 重置后立即回列表生效，不需要用户再点「应用」。
-    // 之前只清本地状态不重载，用户会看到「点了重置但列表没变」。
-    // 面板保持打开，方便继续调整。
-    reset(true);
   });
 
   sheetApply.addEventListener('click', function () {
-    closeSheet();
+    // 提交草稿：这一步才真正改条件并重载列表
+    state.filters = cloneFilters(draftFilters || {});
+    sheetBody.querySelectorAll('.chip.on').forEach(function (c) { c.classList.remove('on'); });
+    closeSheet();       // 提交后关闭（草稿随之丢弃）
     state.mode = 'list';
     randomBtn.classList.remove('active');
     // 筛选是精细条件，退出「收藏/最近播放」视图避免条件叠加导致空结果
@@ -5171,8 +5519,10 @@ html {
           var card = el('div', 'similar-card');
           var img = document.createElement('img');
           img.loading = 'lazy';
-          img.src = withToken(item.SmallImageUrl || item.BigImageUrl);
           img.alt = item.VID || '';
+          // 缺封面不设 src（src='' 会让浏览器去请求当前页地址）
+          var sUrl = withToken(item.SmallImageUrl || item.BigImageUrl);
+          if (sUrl) img.src = sUrl;
           card.appendChild(img);
           card.appendChild(el('div', 'similar-vid', item.VID || item.Title || fileNameOf(item.FileName) || ''));
           card.addEventListener('click', function () {
