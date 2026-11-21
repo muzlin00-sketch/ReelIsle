@@ -2139,6 +2139,280 @@ html {
   color: var(--fg-secondary);
   opacity: .8;
 }
+
+/* ============================================================
+   移动端补齐功能（排序 / 续播 / 搜索历史 / 实体跳筛选 /
+   退出登录 / 回到顶部 / 空态四分 / 剧照翻页 / 详情补字段）
+
+   统一放在样式表末尾：不覆写上面任何既有规则，
+   只新增类名，避免与已调好的布局互相影响。
+   ============================================================ */
+
+/* ---------- 空态四分：标题 + 可操作的说明 ---------- */
+.empty-title {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--fg-primary);
+  margin-bottom: var(--sp-2);
+}
+.empty-hint {
+  margin: 0 auto;
+  max-width: 30em;
+  line-height: 1.7;
+}
+
+/* ---------- 排序：面板里的一组 chip + 顶栏可见标记 ---------- */
+.sort-group { margin-bottom: var(--sp-5); }
+.sort-group .chip-wrap { gap: var(--sp-2); }
+/* 排序与筛选同属「决定列表内容」的控件，靠一条细分隔线与筛选分组区分 */
+.sort-group::after {
+  content: '';
+  display: block;
+  margin-top: var(--sp-5);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+/* 顶栏当前排序标记：非默认排序时筛选按钮右上角一个圆点，
+   同时在数量徽标后追加排序名（见 syncSortMarker）。
+   不加新按钮：390 宽顶栏已经没有第三个按钮的位置了。 */
+.icon-btn.sorted { position: relative; }
+.icon-btn.sorted::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-deep);
+}
+
+/* ---------- 搜索历史下拉 ---------- */
+.search-history {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 120;
+  display: none;
+  padding: var(--sp-1);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-lift);
+  max-height: 46vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.search-history.show { display: block; }
+
+.sh-item {
+  display: block;
+  width: 100%;
+  padding: 9px var(--sp-3);
+  border: none;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--fg-primary);
+  font-size: var(--fs-caption);
+  text-align: left;
+  cursor: pointer;
+}
+.sh-item .sh-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sh-item:active { background: var(--bg-subtle); }
+
+.sh-clear {
+  display: block;
+  width: 100%;
+  margin-top: var(--sp-1);
+  padding: 9px var(--sp-3);
+  border: none;
+  border-top: 1px solid var(--border-soft);
+  background: none;
+  color: var(--fg-muted);
+  font-size: 11px;
+  text-align: center;
+  cursor: pointer;
+}
+.sh-clear:active { color: var(--fg-secondary); }
+
+/* ---------- 回到顶部 ---------- */
+.to-top {
+  position: fixed;
+  right: var(--sp-4);
+  /* 抬高一档，避开列表底部「已经到底了」与安全区 */
+  bottom: calc(var(--sp-6) + var(--safe-bottom));
+  z-index: 90;
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg-raised);
+  color: var(--fg-secondary);
+  box-shadow: var(--shadow-lift);
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(8px) scale(.92);
+  pointer-events: none;
+  transition: opacity .18s, transform .18s;
+}
+.to-top.show { opacity: 1; transform: none; pointer-events: auto; }
+.to-top svg { width: 20px; height: 20px; }
+.to-top:active { background: var(--bg-subtle); }
+
+/* ---------- 详情页可点实体（演员 / 分类 / 发行商 / 系列 / 导演）---------- */
+/* 能点就必须看得出来：改成强调色 + 尾部箭头 / 虚下划线，
+   不做成「看起来还是纯文字、点一下才发现能点」。 */
+.detail-chip.link {
+  background: var(--accent-wash);
+  border-color: var(--accent-soft);
+  color: var(--accent-deep);
+  cursor: pointer;
+}
+.detail-chip.link::after {
+  content: '›';
+  margin-left: 3px;
+  opacity: .7;
+}
+.detail-chip.link:active { background: var(--accent-soft); }
+
+.detail-actor.link {
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}.detail-actor.link .detail-actor-name {
+  color: var(--accent-deep);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 3px;
+}
+.detail-actor.link:active { opacity: .75; }
+
+/* 演员块由 div 改成 button（整块可点更好命中）：清掉浏览器默认外观，
+   宽度/居中仍沿用上面的 .detail-actor 规则 */
+.detail-actor {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: inherit;
+}
+.detail-actor[disabled] { cursor: default; }
+
+/* 元信息里的可点实体不能换行（与 .detail-meta-line span 的既有处理一致） */
+.detail-meta-line .detail-meta-link { white-space: nowrap; }
+
+.detail-meta-link {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: var(--accent-deep);
+  border-bottom: 1px dashed var(--accent-soft);
+  cursor: pointer;
+}
+.detail-meta-link:active { border-bottom-style: solid; }
+
+/* 详情页「含分段/字幕」这类开关型字段：只读小徽标，不是可点实体 */
+.detail-flag {
+  display: inline-block;
+  padding: 2px var(--sp-2);
+  border-radius: 100px;
+  background: var(--accent-wash);
+  color: var(--accent-deep);
+  font-size: 11px;
+}
+
+/* ---------- 剧照查看器：左右切换 + 位置指示 ---------- */
+.shot-viewer {
+  padding: 0;
+  overflow: hidden;
+  touch-action: pan-y;
+}
+.sv-count {
+  position: absolute;
+  top: calc(var(--safe-top) + 14px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px var(--sp-3);
+  border-radius: 100px;
+  background: rgba(0, 0, 0, .5);
+  color: #EDEAE6;
+  font-size: var(--fs-caption);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.sv-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, .14);
+  color: #fff;
+  font-size: 26px;
+  line-height: 1;
+  cursor: pointer;
+}
+.sv-nav.prev { left: 10px; }
+.sv-nav.next { right: 10px; }
+.sv-nav:active { background: rgba(255, 255, 255, .3); }
+.sv-nav[disabled] { opacity: .25; }
+
+/* ---------- 播放页「从头」入口（续播后用）---------- */
+/* 绝对定位浮在画面左上角：不参与 .vc-row 的 flex 布局（390 宽那一行已排满），
+   也不放进 .vc-top（非全屏时它 display:none，等于看不见）。 */
+.vc-fromstart {
+  position: absolute;
+  left: 12px;
+  top: calc(var(--safe-top) + 12px);
+  z-index: 6;
+  flex-shrink: 0;
+  padding: 6px var(--sp-3);
+  border: 1px solid rgba(255, 255, 255, .28);
+  border-radius: 100px;
+  background: rgba(0, 0, 0, .45);
+  color: #EDEAE6;
+  font-size: var(--fs-caption);
+  cursor: pointer;
+  pointer-events: auto;
+}
+.vc-fromstart:active { background: rgba(255, 255, 255, .22); }
+/* 全屏时 .vc-top 会出现（标题 + 关闭按钮占着顶部），往下让开一行 */
+.video-wrap:fullscreen .vc-fromstart,
+.video-wrap:-webkit-full-screen .vc-fromstart {
+  top: calc(var(--safe-top) + 58px);
+  color: #fff;
+}
+
+/* ---------- 退出登录（筛选面板底部，低调入口）---------- */
+.sheet-logout {
+  display: block;
+  margin: var(--sp-3) auto 0;
+  padding: 6px var(--sp-4);
+  border: none;
+  background: none;
+  color: var(--fg-muted);
+  font-size: var(--fs-caption);
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.sheet-logout[hidden] { display: none; }
+.sheet-logout:active { color: var(--fg-secondary); }
 </style>
 </head>
 <body>
@@ -2200,6 +2474,8 @@ html {
     </svg>
     <input class="search-input" id="searchInput" type="search"
            placeholder="搜索识别码或标题" autocomplete="off" autocorrect="off" spellcheck="false">
+    <!-- 搜索历史：聚焦且输入框为空时展开（见 JS 的 bindSearchHistory） -->
+    <div class="search-history" id="searchHistory" aria-label="搜索历史"></div>
   </div>
   <div class="filter-row">
     <div class="libs" id="libs"></div>
@@ -2216,7 +2492,7 @@ html {
 <div class="sheet" id="filterSheet">
   <div class="sheet-handle"></div>
   <div class="sheet-head">
-    <div class="sheet-title">筛选</div>
+    <div class="sheet-title">筛选与排序</div>
     <button class="sheet-reset" id="sheetReset">重置</button>
   </div>
   <div class="sheet-body" id="sheetBody">
@@ -2224,6 +2500,8 @@ html {
   </div>
   <div class="sheet-foot">
     <button class="btn-primary" id="sheetApply">查看结果</button>
+    <!-- 退出登录：只在桌面端启用了访问口令时显示（见 syncAuthUi） -->
+    <button class="sheet-logout" id="logoutBtn" type="button" hidden>退出登录</button>
   </div>
 </div>
 
@@ -2289,6 +2567,13 @@ html {
   <div class="cast-tip" id="castTip">正在搜索局域网内的投影仪…</div>
 </div>
 
+<!-- 回到顶部：滚过约 3 屏才出现（见 JS 的 setupBackToTop） -->
+<button class="to-top" id="toTopBtn" type="button" aria-label="回到顶部" title="回到顶部">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 19V5"/><path d="M5 12l7-7 7 7"/>
+  </svg>
+</button>
+
 <script>
 /* ============================================================
    Jvedio 局域网播放前端
@@ -2318,6 +2603,9 @@ html {
      ============================================================ */
 
   var TOKEN_KEY = 'jvedio_token';
+
+  // 正在「主动退出登录」：此时迟到的 401 不该把提示改成「登录已失效」
+  var explicitLogout = false;
 
   function getToken() {
     try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
@@ -2361,7 +2649,8 @@ html {
       // 令牌失效（桌面端改了口令 / 过期）：清掉并重新要口令
       if (r.status === 401) {
         setToken('');
-        showLogin('登录已失效，请重新输入口令');
+        // 用户主动退出时，迟到的 401 不要盖掉「已退出登录」那句提示
+        if (!explicitLogout) showLogin('登录已失效，请重新输入口令');
         throw new Error('unauthorized');
       }
       return r;
@@ -2381,6 +2670,8 @@ html {
     mode: 'list',     // 'list' | 'random'
     view: '',         // '' | 'favorite' | 'recent'
     sort: '',
+    // 桌面端是否启用了访问口令（决定「退出登录」入口显不显示）
+    authRequired: false,
     // 随机推荐的结果快照。播放页退出后浏览器可能重建页面，
     // 靠它把「随机推荐」恢复回来，而不是退回默认列表。
     randomItems: null,
@@ -2755,6 +3046,58 @@ html {
     grid.appendChild(box);
   }
 
+  /* ---------- 空态四分 ---------- */
+
+  /**
+   * 空列表要能分辨「为什么空」。
+   *
+   * 原来四种情况（搜索无结果 / 筛选无结果 / 库是空的 / 收藏为空）共用一句
+   * 「没有找到内容」，用户没法判断是自己搜错了、筛得太细，还是库里本来就没片。
+   * 这里的判据顺序是有意的：搜索词优先（它最具体），其次是筛选，最后才是库。
+   */
+  function emptyStateInfo() {
+    if (state.keyword) {
+      return {
+        title: '没有找到「' + state.keyword + '」',
+        hint: '换个识别码、标题或文件名片段试试；清空搜索框可以看到全部内容'
+      };
+    }
+    var hasFilters = Object.keys(state.filters).some(function (k) {
+      var arr = state.filters[k];
+      return Array.isArray(arr) && arr.length > 0;
+    });
+    if (hasFilters) {
+      return {
+        title: '当前筛选条件下没有内容',
+        hint: '条件可能叠得太细了，打开筛选面板（右上角）减少几项再试'
+      };
+    }
+    if (state.view === 'favorite') {
+      return {
+        title: '这个库里还没有收藏',
+        hint: '把星级点到 1 星以上，就会出现在「我的收藏」里'
+      };
+    }
+    if (state.view === 'recent') {
+      return {
+        title: '这个库里还没有播放记录',
+        hint: '看过的片子会按最近播放排在这里'
+      };
+    }
+    return {
+      title: '这个库还是空的',
+      hint: '在电脑端导入视频后，刷新这里就会出现内容'
+    };
+  }
+
+  function renderEmptyState() {
+    var info = emptyStateInfo();
+    var box = el('div', 'empty');
+    box.appendChild(el('div', 'empty-title', info.title));
+    box.appendChild(el('div', 'empty-hint', info.hint));
+    grid.appendChild(box);
+  }
+
   function loadPage() {
     // 随机推荐不是分页列表：滚动触发（含 IntersectionObserver）一律不生效，
     // 否则用户往下滚，随机结果会被普通列表第 1 页顶掉。
@@ -2789,11 +3132,13 @@ html {
 
       state.totalPages = data.TotalPages || 1;
       state.totalCount = data.TotalCount || 0;
-      countBadge.textContent = state.totalCount.toLocaleString() + ' 部';
+      // 数量徽标同时承担「当前排序」的可见标记（见 syncSortMarker）
+      countKnown = true;
+      syncSortMarker();
 
       var items = data.Items || [];
       if (items.length === 0 && myPage === 1) {
-        grid.appendChild(el('div', 'empty', '没有找到内容'));
+        renderEmptyState();
       } else {
         // 单条坏数据只跳过这一条：原来 forEach(renderCard) 里任何一条抛错
         // 都会中断整页渲染（0 张卡 + page 不推进 + 重试链 = P0 死循环）。
@@ -3122,6 +3467,60 @@ html {
     }, 180);
   }
 
+  /* ============================================================
+     详情页实体 → 列表筛选
+
+     演员 / 分类 / 发行商 / 系列 / 导演本来就是筛选面板的维度，
+     做成可点之后「看到某个演员，直接看他/她的其它片」这条路才通。
+     筛选面板每个维度只渲染前 30 项，第 31 位之后的演员在手机上
+     永远选不到——详情页是唯一能达到的入口。
+
+     提交方式：直接提交 + 跳回列表（用户意图明确，不必让他再点「查看结果」）。
+     替换而不是追加：点演员名 = 「我要看这个人的片」，
+     若把旧条件叠上去，很容易得到 0 条并让人以为没有。
+     ============================================================ */
+
+  var ENTITY_LABEL = { actors: '演员', genres: '分类', studios: '发行商', series: '系列', directors: '导演' };
+
+  function filterFromEntity(field, value) {
+    value = (value == null) ? '' : String(value).trim();
+    if (!value || !ENTITY_LABEL[field]) return;
+
+    state.filters = {};
+    state.filters[field] = [value];
+    state.view = '';
+    state.mode = 'list';
+    draftFilters = null;
+    draftSort = null;
+    randomBtn.classList.remove('active');
+    syncViewTabs();
+    syncSortMarker();
+
+    // 先收起详情页（用户要的是列表），再重载。顺序反了会看到新列表被详情页盖住。
+    closeDetail();
+    reset(true);
+    toast('已按' + ENTITY_LABEL[field] + '筛选：' + value);
+  }
+
+  function entityChip(field, name) {
+    var chip = el('button', 'detail-chip link', name);
+    chip.type = 'button';
+    chip.title = '查看同一' + ENTITY_LABEL[field] + '的其它影片';
+    chip.addEventListener('click', function (e) {
+      e.stopPropagation();
+      filterFromEntity(field, name);
+    });
+    return chip;
+  }
+
+  function entityMeta(field, label, value) {
+    var b = el('button', 'detail-meta-link', label + ' ' + value);
+    b.type = 'button';
+    b.title = '查看同一' + ENTITY_LABEL[field] + '的其它影片';
+    b.addEventListener('click', function () { filterFromEntity(field, value); });
+    return b;
+  }
+
   function renderDetail(d) {
     currentDetail = d;
     detailHeadVid.textContent = d.VID || d.Title || fileNameOf(d.FileName) || ('#' + d.DataID);
@@ -3165,16 +3564,35 @@ html {
     if (meta1.children.length) heroInfo.appendChild(meta1);
 
     var meta2 = el('div', 'detail-meta-line');
-    if (d.Studio) meta2.appendChild(el('span', null, '发行 ' + d.Studio));
-    if (d.Director) meta2.appendChild(el('span', null, '导演 ' + d.Director));
-    if (d.Series) meta2.appendChild(el('span', null, '系列 ' + d.Series));
+    if (d.Studio) meta2.appendChild(entityMeta('studios', '发行', d.Studio));
+    if (d.Director) meta2.appendChild(entityMeta('directors', '导演', d.Director));
+    if (d.Series) meta2.appendChild(entityMeta('series', '系列', d.Series));
     if (meta2.children.length) heroInfo.appendChild(meta2);
 
-    // 播放量 / 评分
+    /* 服务端已下发、原来前端没渲染的字段（有值才显示，缺字段不留痕迹）。
+       Publisher 与 Studio 在桌面端是两个字段（发行商 / 出品方），文案分开。 */
+    var meta3 = el('div', 'detail-meta-line');
+    if (d.Publisher) meta3.appendChild(el('span', null, '出品 ' + d.Publisher));
+    if (d.Country) meta3.appendChild(el('span', null, '地区 ' + d.Country));
+    // ReleaseYear 是 int：Number() 归一后再判，避免 "0" 或 NaN 被当成有值
+    var relYear = Number(d.ReleaseYear);
+    if (isFinite(relYear) && relYear > 0) meta3.appendChild(el('span', null, '年份 ' + relYear));
+    if (meta3.children.length) heroInfo.appendChild(meta3);
+
+    // 播放量 / 评分 / 收藏数
     var statLine = el('div', 'detail-meta-line');
     if (d.ViewCount) statLine.appendChild(el('span', null, '观看 ' + d.ViewCount + ' 次'));
     if (Number(d.Grade) > 0) statLine.appendChild(el('span', null, '我的评分 ' + Number(d.Grade).toFixed(1) + ' 星'));
+    var favCount = Number(d.FavoriteCount);
+    if (isFinite(favCount) && favCount > 0) statLine.appendChild(el('span', null, '被收藏 ' + favCount + ' 次'));
     if (statLine.children.length) heroInfo.appendChild(statLine);
+
+    // 是否分段 / 带字幕：布尔字段，只在为真时给一枚徽标
+    if (d.HasSubSection === true) {
+      var flagLine = el('div', 'detail-meta-line');
+      flagLine.appendChild(el('span', 'detail-flag', '含分段/字幕'));
+      heroInfo.appendChild(flagLine);
+    }
 
     hero.appendChild(heroInfo);
     detailBody.appendChild(hero);
@@ -3223,7 +3641,7 @@ html {
       var gsec = el('div', 'detail-section');
       gsec.appendChild(el('div', 'detail-section-title', '类别'));
       var gwrap = el('div', 'detail-chips');
-      d.Genres.forEach(function (g) { gwrap.appendChild(el('span', 'detail-chip', g)); });
+      d.Genres.forEach(function (g) { gwrap.appendChild(entityChip('genres', g)); });
       gsec.appendChild(gwrap);
       detailBody.appendChild(gsec);
     }
@@ -3245,7 +3663,18 @@ html {
       var awrap = el('div', 'detail-actors');
       d.ActorList.forEach(function (a) {
         a = a || {};
-        var box = el('div', 'detail-actor');
+        // 整块演员（头像 + 名字）可点：名字只有 11px，只让文字可点在手机上很难命中
+        var box = el('button', 'detail-actor link');
+        box.type = 'button';
+        if (a.ActorName) {
+          box.title = '查看「' + a.ActorName + '」的其它影片';
+          box.addEventListener('click', function () {
+            filterFromEntity('actors', a.ActorName);
+          });
+        } else {
+          box.disabled = true;   // 没有名字就没法拿它筛选，别给假的可点暗示
+          box.classList.remove('link');
+        }
         var img = document.createElement('img');
         img.loading = 'lazy';
         img.alt = a.ActorName || '';
@@ -3266,32 +3695,38 @@ html {
 
     /* ---------- 内容截图 ---------- */
     if (Array.isArray(d.PreviewImageUrls) && d.PreviewImageUrls.length) {
-      var ssec = el('div', 'detail-section');
-      ssec.appendChild(el('div', 'detail-section-title', '内容截图'));
-      var shots = el('div', 'detail-shots');
-      d.PreviewImageUrls.forEach(function (url) {
-        var shot = el('div', 'detail-shot');
-        var img = document.createElement('img');
-        img.loading = 'lazy';
-        img.alt = '';
-        var shotUrl = withToken(url);
-        if (!shotUrl) {
-          // 数组里混进空值：隐藏这一格，不请求 /undefined
-          shot.classList.add('failed');
+      // 先剔掉空值再进循环：查看器按下标翻页，混着空值会让「第 2/N 张」
+      // 与用户看到的第 2 张对不上（跳一张空白）。
+      var shotUrls = d.PreviewImageUrls.filter(function (u) { return !!u; });
+      if (shotUrls.length) {
+        var ssec = el('div', 'detail-section');
+        ssec.appendChild(el('div', 'detail-section-title', '内容截图'));
+        var shots = el('div', 'detail-shots');
+        shotUrls.forEach(function (url, idx) {
+          var shot = el('div', 'detail-shot');
+          var img = document.createElement('img');
+          img.loading = 'lazy';
+          img.alt = '';
+          var shotUrl = withToken(url);
+          if (!shotUrl) {
+            // 极端情况（withToken 返回空）也不请求 /undefined
+            shot.classList.add('failed');
+            shot.appendChild(img);
+            shots.appendChild(shot);
+            return;
+          }
+          img.src = shotUrl;
+          // 加载完成前保持灰底；失败就整块隐藏，避免留下一排空白方块
+          img.addEventListener('load', function () { shot.classList.add('ok'); });
+          img.addEventListener('error', function () { shot.classList.add('failed'); });
+          // 传整份列表 + 当前下标：查看器里要能左右翻
+          img.addEventListener('click', function () { showShotViewer(shotUrls, idx); });
           shot.appendChild(img);
           shots.appendChild(shot);
-          return;
-        }
-        img.src = shotUrl;
-        // 加载完成前保持灰底；失败就整块隐藏，避免留下一排空白方块
-        img.addEventListener('load', function () { shot.classList.add('ok'); });
-        img.addEventListener('error', function () { shot.classList.add('failed'); });
-        img.addEventListener('click', function () { showShotViewer(url); });
-        shot.appendChild(img);
-        shots.appendChild(shot);
-      });
-      ssec.appendChild(shots);
-      detailBody.appendChild(ssec);
+        });
+        ssec.appendChild(shots);
+        detailBody.appendChild(ssec);
+      }
     }
 
     /* ---------- 相似推荐 ---------- */
@@ -3300,20 +3735,210 @@ html {
     loadSimilar(d.DataID, similarBox, true);
   }
 
-  /* 截图大图查看 */
+  /* ============================================================
+     截图大图查看器（支持左右切换）
+
+     原来只能看单张、点任意处关闭：详情页有 3~12 张截图时，
+     想对比只能关掉再点下一张，每次都重新解码。
+     现在用「列表 + 索引」：左右按钮、横向滑动、键盘左右都能翻，
+     顶部显示「第 3/12 张」这样的位置。
+     ============================================================ */
   var shotViewer = null;
-  function showShotViewer(url) {
-    if (!shotViewer) {
-      shotViewer = el('div', 'shot-viewer');
-      shotViewer.addEventListener('click', function () { shotViewer.classList.remove('show'); });
-      document.body.appendChild(shotViewer);
-    }
-    shotViewer.innerHTML = '';
-    var img = document.createElement('img');
-    img.src = withToken(url);
-    shotViewer.appendChild(img);
+  var shotList = [];
+  var shotIdx = 0;
+  var shotImg = null;
+  var shotCount = null;
+  var shotPrev = null;
+  var shotNext = null;
+
+  function buildShotViewer() {
+    // pointerup 与随后补发的 click 之间用一个时间戳隔开：
+    // 刚横向滑过一张后浏览器仍会派发 click，不拦就会「翻一张顺便关掉」。
+    var swipeAt = 0;
+    var startX = 0, startY = 0, tracking = false;
+    // 按下的位置：用来区分「点一下」和「拖着走」。
+    // 在按钮上按下、滑到别处松手时，click 的目标是两者的共同祖先（查看器本身），
+    // 只按目标判断会被当成「点空白」而误关。
+    var downX = 0, downY = 0;
+
+    shotViewer = el('div', 'shot-viewer');
+
+    shotCount = el('div', 'sv-count', '');
+
+    shotPrev = el('button', 'sv-nav prev', '‹');
+    shotPrev.type = 'button';
+    shotPrev.setAttribute('aria-label', '上一张');
+    shotPrev.addEventListener('click', function (e) { e.stopPropagation(); stepShot(-1); });
+
+    shotNext = el('button', 'sv-nav next', '›');
+    shotNext.type = 'button';
+    shotNext.setAttribute('aria-label', '下一张');
+    shotNext.addEventListener('click', function (e) { e.stopPropagation(); stepShot(1); });
+
+    shotImg = document.createElement('img');
+    shotImg.alt = '';
+
+    shotViewer.appendChild(shotCount);
+    shotViewer.appendChild(shotPrev);
+    shotViewer.appendChild(shotImg);
+    shotViewer.appendChild(shotNext);
+
+    // 点空白处关闭；点图片本身不关闭（看细节时容易误触）
+    shotViewer.addEventListener('click', function (e) {
+      if (Date.now() - swipeAt < 400) return;
+      if (e.target === shotImg) return;
+      // 按下后移动过（横向滑动，或在按钮上按下又滑走）：不算「点空白关闭」
+      if (Math.abs(e.clientX - downX) > 10 || Math.abs(e.clientY - downY) > 10) return;
+      closeShotViewer();
+    });
+
+    shotViewer.addEventListener('pointerdown', function (e) {
+      downX = e.clientX;
+      downY = e.clientY;
+      if (e.target === shotPrev || e.target === shotNext) return;
+      startX = e.clientX;
+      startY = e.clientY;
+      tracking = true;
+    });
+
+    shotViewer.addEventListener('pointerup', function (e) {
+      if (!tracking) return;
+      tracking = false;
+      var dx = e.clientX - startX;
+      var dy = e.clientY - startY;
+      // 只看明显的横向位移，避免竖向滚动/轻点被当成翻页
+      if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+        swipeAt = Date.now();
+        stepShot(dx < 0 ? 1 : -1);
+      }
+    });
+
+    document.body.appendChild(shotViewer);
+  }
+
+  function paintShot() {
+    if (!shotList.length) return;
+    shotImg.src = withToken(shotList[shotIdx]);
+    shotCount.textContent = '第 ' + (shotIdx + 1) + '/' + shotList.length + ' 张';
+    shotPrev.disabled = shotIdx <= 0;
+    shotNext.disabled = shotIdx >= shotList.length - 1;
+  }
+
+  function stepShot(delta) {
+    var next = shotIdx + delta;
+    if (next < 0 || next >= shotList.length) return;
+    shotIdx = next;
+    paintShot();
+  }
+
+  function closeShotViewer() {
+    if (!shotViewer) return;
+    shotViewer.classList.remove('show');
+    shotImg.removeAttribute('src');   // 关掉就释放解码位图，别留在内存里
+    shotList = [];
+    shotIdx = 0;
+  }
+
+  function showShotViewer(list, index) {
+    shotList = (list || []).filter(function (u) { return !!u; });
+    if (!shotList.length) return;
+    shotIdx = Math.max(0, Math.min(shotList.length - 1, index || 0));
+    if (!shotViewer) buildShotViewer();
+    paintShot();
     shotViewer.classList.add('show');
   }
+
+  document.addEventListener('keydown', function (e) {
+    if (!shotViewer || !shotViewer.classList.contains('show')) return;
+    if (e.key === 'ArrowLeft') stepShot(-1);
+    else if (e.key === 'ArrowRight') stepShot(1);
+    else if (e.key === 'Escape') closeShotViewer();
+  });
+
+  /* ============================================================
+     播放进度记忆（续播）
+
+     现状是零持久化：看到 40 分钟切出去，回来从 0 开始。
+     这里只存本机 localStorage，不与服务端同步（服务端没有这个字段，
+     单机自用也没必要跨设备合并）。
+
+     存储结构：{ "<DataID>": { t: 秒, d: 更新时刻 } }
+     写盘时机：播放中每 5 秒最多一次（timeupdate 里按墙钟节流）、
+               pause、seeked（拖完松手）、关闭播放页、beforeunload。
+     恢复条件：30 秒 < t < 时长 - 30 秒。
+     清除条件：播到最后 30 秒内（否则下次打开又跳回结尾）。
+     ============================================================ */
+
+  var PROGRESS_KEY = 'jvedio.progress.v1';
+  var PROGRESS_SAVE_MS = 5000;    // 写盘节流间隔：播放中最多每 5 秒一次
+  var PROGRESS_MIN_SEC = 30;      // 少于 30 秒不记（点开就退，没有续播价值）
+  var PROGRESS_TAIL_SEC = 30;     // 距结尾 30 秒内视为看完
+  var PROGRESS_MAX_ENTRIES = 300; // 上限：按「最近更新」淘汰，防止 localStorage 无限增长
+
+  function readProgressMap() {
+    try {
+      var raw = localStorage.getItem(PROGRESS_KEY);
+      var obj = raw ? JSON.parse(raw) : null;
+      return (obj && typeof obj === 'object') ? obj : {};
+    } catch (e) {
+      return {};   // 隐私模式 / 脏数据：当作没有进度
+    }
+  }
+
+  function writeProgressMap(map) {
+    try { localStorage.setItem(PROGRESS_KEY, JSON.stringify(map)); } catch (e) { /* 忽略 */ }
+  }
+
+  function getProgress(dataId) {
+    if (dataId == null) return 0;
+    var p = readProgressMap()[String(dataId)];
+    var t = p ? Number(p.t) : 0;
+    return (t > 0) ? t : 0;
+  }
+
+  function saveProgress(dataId, sec) {
+    if (dataId == null) return;
+    sec = Number(sec);
+    if (!isFinite(sec) || sec <= 0) return;
+    var map = readProgressMap();
+    map[String(dataId)] = { t: Math.floor(sec), d: Date.now() };
+    var keys = Object.keys(map);
+    if (keys.length > PROGRESS_MAX_ENTRIES) {
+      keys.sort(function (a, b) { return (map[a].d || 0) - (map[b].d || 0); });
+      for (var i = 0; i < keys.length - PROGRESS_MAX_ENTRIES; i++) delete map[keys[i]];
+    }
+    writeProgressMap(map);
+  }
+
+  function clearProgress(dataId) {
+    if (dataId == null) return;
+    var map = readProgressMap();
+    var key = String(dataId);
+    if (!(key in map)) return;
+    delete map[key];
+    writeProgressMap(map);
+  }
+
+  /**
+   * 取「此刻值得记住的位置」。
+   * 已进入结尾区间时返回 0 —— 调用方据此既不写盘、也顺手清掉旧进度。
+   */
+  function progressOfVideo(video) {
+    if (!video) return 0;
+    var t = video.currentTime;
+    var dur = video.duration;
+    if (!isFinite(t) || t <= 0) return 0;
+    if (isFinite(dur) && dur > 0 && t > dur - PROGRESS_TAIL_SEC) return 0;
+    return t;
+  }
+
+  /* 直接关标签页 / 切到别的 App 时也要落盘：timeupdate 可能来不及跑 */
+  window.addEventListener('beforeunload', function () {
+    var video = videoWrap.querySelector('video');
+    if (!video || !playerDataId) return;
+    var t = progressOfVideo(video);
+    if (t) saveProgress(playerDataId, t);
+  });
 
   /* ---------- 播放 ---------- */
 
@@ -3525,6 +4150,18 @@ html {
     vc.appendChild(skipL);
     vc.appendChild(skipR);
     vc.appendChild(bottom);
+
+    /* 「从头开始」入口：只在本次真的跳到了历史位置时出现。
+       不放进 .vc-top —— 那个容器非全屏时是 display:none，
+       放进去等于普通播放时根本看不到；也不放进 .vc-row ——
+       390 宽那一行已经排满（播放/±10/时间/倍速/全屏），再加会溢出。
+       改成浮在画面左上角的绝对定位小胶囊：不占布局，随控件一起显隐。 */
+    var resumeBtn = el('button', 'vc-fromstart', '从头');
+    resumeBtn.type = 'button';
+    resumeBtn.title = '从头开始播放（清除本片进度）';
+    resumeBtn.style.display = 'none';
+    vc.appendChild(resumeBtn);
+
     videoWrap.appendChild(vc);
 
     /* ---------- 状态同步 ---------- */
@@ -3582,6 +4219,111 @@ html {
     onVideo(video, 'waiting', onWait);
     onVideo(video, 'playing', onBuffered);
     onVideo(video, 'canplay', onCanPlay);
+
+    /* ============================================================
+       观看门槛：播够才算「看过」
+
+       原来 'playing' 一触发就 markWatched：点开 2 秒也算看过，
+       还会把这条顶到「最近播放」第一位，那条视图就废了。
+
+       门槛取 max(60 秒, 时长的 5%)：
+       - 60 秒下限兜住误触、预览、「只是想看看是什么」；
+       - 5% 兜住长片——2 小时的片如果只播 60 秒就记，等于没看。
+       计时用「连续播放的媒体时间增量」，跳转造成的跳跃不计入
+       （否则把进度条拖到 90% 就能立刻算看过）。
+       ============================================================ */
+    var WATCH_MIN_SEC = 60;
+    var WATCH_MIN_RATIO = 0.05;
+
+    function watchThreshold(dur) {
+      if (!isFinite(dur) || dur <= 0) return WATCH_MIN_SEC;
+      return Math.max(WATCH_MIN_SEC, dur * WATCH_MIN_RATIO);
+    }
+
+    var watchedSec = 0;
+    var lastMediaT = null;
+    var watchedMarked = false;
+    // 这里要能拿到 d.DataID：投屏态没有本机 video（renderPlayer 不会建），自然不会记
+    var watchDataId = d && d.DataID;
+
+    function trackWatch() {
+      var t = video.currentTime;
+      // 只累加「接着上一刻往前走、且跨度合理」的那一段；
+      // timeupdate 间隔约 0.25s，2x/4x 倍速下媒体跨度也就 1s 左右。
+      if (lastMediaT !== null && t > lastMediaT && (t - lastMediaT) < 2)
+        watchedSec += (t - lastMediaT);
+      lastMediaT = t;
+
+      if (watchedMarked || watchDataId == null) return;
+      if (watchedSec < watchThreshold(video.duration)) return;
+      watchedMarked = true;
+      markWatched(watchDataId);
+    }
+
+    onVideo(video, 'timeupdate', trackWatch);
+    // 拖动/跳转后重新记基准点，避免把「跳过去的那段」算成看过
+    onVideo(video, 'seeking', function () { lastMediaT = null; });
+    onVideo(video, 'ended', trackWatch);
+
+    /* ============================================================
+       续播：恢复上次位置 + 定时写盘
+
+       顺序讲究：loadedmetadata 时就试一次；此时还没拿到 seekable
+       就先放过，等 canplay / play 再试——直接写 currentTime 会被浏览器丢弃，
+       表现为「有时能续上有时不能」。
+       ============================================================ */
+    var lastSavedAt = 0;
+    var resumeApplied = false;
+
+    function remember() {
+      var t = progressOfVideo(video);
+      if (!t || watchDataId == null) return;
+      lastSavedAt = Date.now();
+      saveProgress(watchDataId, t);
+    }
+
+    function rememberThrottled() {
+      if (Date.now() - lastSavedAt < PROGRESS_SAVE_MS) return;
+      remember();
+    }
+
+    onVideo(video, 'timeupdate', rememberThrottled);
+    onVideo(video, 'pause', remember);
+    onVideo(video, 'seeked', remember);
+    // 播到结尾：清掉进度，否则下次打开又跳到结尾
+    onVideo(video, 'ended', function () {
+      if (watchDataId != null) clearProgress(watchDataId);
+    });
+
+    function applyResume() {
+      if (resumeApplied || watchDataId == null) return;
+      var stored = getProgress(watchDataId);
+      var dur = video.duration;
+      if (!stored || !isFinite(dur) || dur <= 0) return;
+      // 太靠前没意义，太靠后等于看完了（那就不该再跳回去）
+      if (stored <= PROGRESS_MIN_SEC || stored >= dur - PROGRESS_TAIL_SEC) return;
+      // 还没有可 seek 的可寻址区间：等下一次事件
+      if (video.seekable.length === 0) return;
+
+      resumeApplied = true;
+      video.currentTime = stored;
+      resumeBtn.style.display = '';
+      toast('已从 ' + fmtTime(stored) + ' 继续播放');
+    }
+
+    onVideo(video, 'loadedmetadata', applyResume);
+    onVideo(video, 'canplay', applyResume);
+    onVideo(video, 'play', applyResume);
+
+    resumeBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      resumeApplied = true;      // 用户明确要求从头，别再被后续事件拉回去
+      video.currentTime = 0;
+      if (watchDataId != null) clearProgress(watchDataId);
+      resumeBtn.style.display = 'none';
+      updateProgress();
+      toast('已从头开始');
+    });
 
     function togglePlay() {
       if (video.paused) video.play().catch(function () {});
@@ -3991,13 +4733,8 @@ html {
         videoWrap.appendChild(box);
       }
       onVideo(video, 'error', onVideoError);
-      // 开始播放时记一次观看（写 ViewCount / ViewDate，桌面端「最近播放」依赖它）。
-      // 只记一次：命中后自己摘掉，但仍留在登记表里由 releaseVideo 统一收尾。
-      function onFirstPlaying() {
-        video.removeEventListener('playing', onFirstPlaying);
-        markWatched(d.DataID);
-      }
-      onVideo(video, 'playing', onFirstPlaying);
+      // 观看记录不再挂在 'playing' 上：改为播够时长门槛后由 buildControls 里的
+      // trackWatch 调 markWatched（见那里的说明）。这里只负责建元素与控件。
       videoWrap.appendChild(video);
       buildControls(video, d);
     }
@@ -4111,6 +4848,13 @@ html {
       return;
 
     var video = videoWrap.querySelector('video');
+
+    // 关页前先把进度落盘：releaseVideo 会摘掉 src，之后 currentTime 就归零了，
+    // 再想记也拿不到位置（这是「看到 40 分钟切出去、回来从 0 开始」的根因）。
+    if (video && playerDataId) {
+      var closePos = progressOfVideo(video);
+      if (closePos) saveProgress(playerDataId, closePos);
+    }
 
     // ★ 必须在隐藏界面「之前」同步退出全屏。
     // 全屏元素 .video-wrap 在 .player-page 里面，播放页一旦 display:none，
@@ -4732,6 +5476,14 @@ html {
    * 返回键行为与换片前完全一致（按一次回列表）。
    */
   function switchPlayerVideo(dataId) {
+    // 换片前先记旧片的进度：那个 <video> 马上被 releaseVideo 清 src，位置就没了。
+    // 必须在改写 playerDataId 之前取，否则会记到新片头上。
+    var oldVideo = videoWrap.querySelector('video');
+    if (oldVideo && playerDataId) {
+      var oldPos = progressOfVideo(oldVideo);
+      if (oldPos) saveProgress(playerDataId, oldPos);
+    }
+
     // 换片后当前片就是这一部：openPlayer 的幂等判断依赖它
     playerDataId = dataId;
 
@@ -5010,6 +5762,113 @@ html {
     step();
   }
 
+  /* ============================================================
+     搜索历史
+
+     本机 localStorage，最近 10 个非空关键词，去重、最新在前。
+     展示时机：搜索框获得焦点且内容为空（「不知道搜什么」时才需要它）；
+     一旦开始输入就收起，避免下拉挡住列表。
+     与既有防抖/输入法逻辑的关系：只在「词确定下来」时写历史
+     （scheduleSearch 与点历史项两处），组词过程中的拼音不会入史。
+     ============================================================ */
+
+  var HISTORY_KEY = 'jvedio.searchHistory.v1';
+  var HISTORY_MAX = 10;
+  var historyEl = document.getElementById('searchHistory');
+  var historyHideTimer = null;
+
+  function readHistory() {
+    try {
+      var raw = localStorage.getItem(HISTORY_KEY);
+      var arr = raw ? JSON.parse(raw) : null;
+      if (!Array.isArray(arr)) return [];
+      return arr.filter(function (s) {
+        return typeof s === 'string' && s.trim();
+      }).slice(0, HISTORY_MAX);
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function writeHistory(arr) {
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(arr)); } catch (e) { /* 忽略 */ }
+  }
+
+  function pushHistory(kw) {
+    kw = (kw || '').trim();
+    if (!kw) return;
+    var arr = readHistory().filter(function (s) { return s !== kw; });
+    arr.unshift(kw);
+    writeHistory(arr.slice(0, HISTORY_MAX));
+  }
+
+  function hideHistory() {
+    clearTimeout(historyHideTimer);
+    if (historyEl) historyEl.classList.remove('show');
+  }
+
+  function renderHistory() {
+    if (!historyEl) return;
+    historyEl.innerHTML = '';
+    var arr = readHistory();
+    if (!arr.length) return;
+    arr.forEach(function (kw) {
+      var row = el('button', 'sh-item');
+      row.type = 'button';
+      row.appendChild(el('span', 'sh-text', kw));
+      row.addEventListener('click', function () {
+        searchInput.value = kw;
+        hideHistory();
+        clearTimeout(searchTimer);       // 取消待发的防抖，立即按这个词搜
+        pushHistory(kw);
+        if (kw === state.keyword) return; // 词没变就不白拉一次列表
+        state.keyword = kw;
+        reset(true);
+      });
+      historyEl.appendChild(row);
+    });
+
+    var clearBtn = el('button', 'sh-clear', '清空历史');
+    clearBtn.type = 'button';
+    clearBtn.addEventListener('click', function () {
+      writeHistory([]);
+      historyEl.innerHTML = '';
+      hideHistory();
+    });
+    historyEl.appendChild(clearBtn);
+  }
+
+  function showHistory() {
+    if (!historyEl) return;
+    clearTimeout(historyHideTimer);
+    // 已经输入了内容：历史让位给「继续打字」
+    if ((searchInput.value || '').trim()) { hideHistory(); return; }
+    renderHistory();
+    if (historyEl.children.length) historyEl.classList.add('show');
+  }
+
+  searchInput.addEventListener('focus', showHistory);
+  searchInput.addEventListener('blur', function () {
+    // 延迟收起：手指抬起时输入框已失焦，立刻隐藏会让「点历史项」点空
+    clearTimeout(historyHideTimer);
+    historyHideTimer = setTimeout(hideHistory, 180);
+  });
+
+  // 点到搜索框和下拉之外的任何地方就收起。
+  // 没有这一条时：清空搜索框会让历史重新展开并盖住下面的库芯片/视图标签，
+  // 用户想切库会点不动（面板拦截了点击）——这是比「不知道怎么收起」更糟的体验。
+  // 用捕获阶段 + pointerdown：面板先隐藏，随后那一下 click 仍落在原目标上。
+  document.addEventListener('pointerdown', function (e) {
+    if (!historyEl || !historyEl.classList.contains('show')) return;
+    if (searchInput.contains(e.target) || historyEl.contains(e.target)) return;
+    hideHistory();
+  }, true);
+
+  // 一开始滚动就收起：用户已经在浏览列表，下拉不该继续盖着内容
+  window.addEventListener('scroll', function () {
+    if (historyEl && historyEl.classList.contains('show')) hideHistory();
+  }, { passive: true });
+
   // 搜索防抖
   var searchTimer = null;
   // 中文输入法组词中：此时的 input 事件带的是拼音（nihao），不能拿去搜
@@ -5022,6 +5881,8 @@ html {
       // 词没变就不重载：组词/回车等重复触发不该白拉一次列表
       if (kw === state.keyword) return;
       state.keyword = kw;
+      // 词定下来才写历史：组词途中的拼音不会走到这里（见 composition 处理）
+      if (kw) pushHistory(kw);
       // 搜索是全局的，退出「收藏/最近播放」视图，
       // 否则会出现「在收藏里搜不到、但内容其实存在」的困惑
       reset(true);
@@ -5043,6 +5904,9 @@ html {
     // 组词期间不搜；e.isComposing 兜住部分安卓 WebView 不派发 compositionstart
     // 的情况（compositionend 之后那次 input 的 isComposing 已是 false）。
     if (searchComposing || (e && e.isComposing)) return;
+    // 清空输入框（含点原生 × 清除）后历史重新可用；开始打字就收起
+    if ((searchInput.value || '').trim()) hideHistory();
+    else showHistory();
     scheduleSearch();
   });
 
@@ -5077,6 +5941,42 @@ html {
       scrollSaveTimer = setTimeout(saveListState, 400);
     }, { passive: true });
   }
+
+  /* ============================================================
+     回到顶部
+
+     滚到第 15 屏想回顶只能一路甩；而 body 上的 overscroll-behavior-y: none
+     把原生的「下拉刷新/回顶」手势也禁了（那是有意为之，不去改它）。
+     这里给一个浮动按钮：超过约 3 屏才出现，点一下平滑回顶。
+
+     滚动监听用 requestAnimationFrame 节流：滚动手势每秒能触发上百次 scroll，
+     每次都读 scrollY / 改 class 会与合成线程抢主线程。
+     ============================================================ */
+
+  var toTopBtn = document.getElementById('toTopBtn');
+  var toTopQueued = false;
+
+  function syncToTop() {
+    toTopQueued = false;
+    var y = window.scrollY || 0;
+    // 3 屏：手机上大约滚过 2~3 页卡片，才开始觉得「该回顶了」
+    var threshold = (window.innerHeight || 600) * 3;
+    toTopBtn.classList.toggle('show', y > threshold);
+  }
+
+  window.addEventListener('scroll', function () {
+    if (toTopQueued) return;
+    toTopQueued = true;
+    requestAnimationFrame(syncToTop);
+  }, { passive: true });
+
+  toTopBtn.addEventListener('click', function () {
+    try {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (e) {
+      window.scrollTo(0, 0);    // 老浏览器不支持 options 对象
+    }
+  });
 
     /* ============================================================
      视图切换（全部 / 收藏 / 最近播放）
@@ -5228,6 +6128,111 @@ html {
      筛选面板
      ============================================================ */
 
+  /* ============================================================
+     排序
+
+     服务端 /api/videos?sort= 有 9 种白名单（LanServer.BuildOrder）。
+     前端早就在 buildUrl 里传 state.sort，也在 sessionStorage 里存了它，
+     但一直没有 UI 入口——用户永远只能用默认顺序。
+
+     入口放在筛选面板里（与筛选同属「决定列表内容」的控件）：
+     顶栏在 390 宽已经有两颗按钮，再加一颗会把 logo/数量挤爆。
+     和筛选一样走草稿：点「查看结果」才提交，关面板丢弃。
+     ============================================================ */
+
+  var SORT_OPTIONS = [
+    { v: '',          label: '默认（导入顺序）', short: '' },
+    { v: 'date',      label: '最新导入',        short: '最新导入' },
+    { v: 'date_asc',  label: '最早导入',        short: '最早导入' },
+    { v: 'grade',     label: '我的评分',        short: '评分' },
+    // 服务端 rating 与 grade 同键（都按 Grade 排），这里如实标注，别让用户以为是两种排序
+    { v: 'rating',    label: '评分（与「我的评分」同键）', short: '评分（旧键）' },
+    { v: 'viewcount', label: '观看次数',        short: '观看次数' },
+    { v: 'viewdate',  label: '最近观看',        short: '最近观看' },
+    { v: 'size',      label: '文件大小（大→小）', short: '大文件优先' },
+    { v: 'size_asc',  label: '文件大小（小→大）', short: '小文件优先' },
+    { v: 'title',     label: '标题',            short: '标题' }
+  ];
+
+  // 面板里的排序草稿；null = 面板没开
+  var draftSort = null;
+
+  function sortLabel(v) {
+    for (var i = 0; i < SORT_OPTIONS.length; i++) {
+      if (SORT_OPTIONS[i].v === (v || '')) return SORT_OPTIONS[i].short;
+    }
+    return '';
+  }
+
+  /**
+   * 顶栏「当前排序」标记。
+   * 非默认排序时：数量徽标后追加排序名（如「120 部 · 评分」），
+   * 同时给筛选按钮右上角加一个圆点。两处都不新增按钮，390 宽顶栏不变。
+   */
+  // 是否已经从服务端拿到过数量：区分「还没加载」与「确实是 0 条」
+  var countKnown = false;
+
+  function syncSortMarker() {
+    var label = sortLabel(state.sort);
+    var n = state.totalCount || 0;
+    countBadge.textContent = (countKnown ? n.toLocaleString() + ' 部' : '—') +
+      (label ? ' · ' + label : '');
+    filterBtn.classList.toggle('sorted', !!label);
+  }
+
+  function syncSortCounter() {
+    var box = sheetBody.querySelector('.sel-count[data-for="__sort"]');
+    if (!box) return;
+    box.textContent = ((draftSort || '') !== (state.sort || '')) ? '未应用' : '';
+  }
+
+  /** 面板顶部渲染排序组（每次 renderFilters 都重建，跟着草稿走） */
+  function renderSortGroup() {
+    var group = el('div', 'filter-group sort-group');
+
+    var label = el('div', 'filter-label');
+    label.appendChild(document.createTextNode('排序'));
+    var counter = el('span', 'sel-count');
+    counter.dataset.for = '__sort';
+    label.appendChild(counter);
+    group.appendChild(label);
+
+    var wrap = el('div', 'chip-wrap');
+    SORT_OPTIONS.forEach(function (opt) {
+      var chip = el('button', 'chip sort-chip');
+      chip.type = 'button';
+      chip.dataset.sort = opt.v;
+      chip.appendChild(document.createTextNode(opt.label));
+      if ((draftSort || '') === opt.v) chip.classList.add('on');
+      chip.addEventListener('click', function () {
+        draftSort = opt.v;
+        Array.prototype.forEach.call(wrap.querySelectorAll('.sort-chip'), function (c) {
+          c.classList.toggle('on', (c.dataset.sort || '') === (draftSort || ''));
+        });
+        syncSortCounter();
+      });
+      wrap.appendChild(chip);
+    });
+
+    group.appendChild(wrap);
+    sheetBody.appendChild(group);
+    syncSortCounter();
+  }
+
+  /**
+   * 条件指纹：筛选项只用来比较「有没有改」，
+   * 键/value 顺序都不该影响结论（勾选顺序不同不算改动）。
+   */
+  function filtersSignature(f) {
+    var keys = Object.keys(f || {}).sort();
+    var out = [];
+    keys.forEach(function (k) {
+      var vals = (f[k] || []).slice().sort();
+      if (vals.length) out.push(k + '=' + vals.join(','));
+    });
+    return out.join('&');
+  }
+
   // 后端字段名 -> 中文标签
   // 顺序就是面板里的分组顺序。「我的文件夹」放最前面：
   // 题材（Genre）是 javbus 的繁体词表，不是用户自己的分类方式；
@@ -5280,6 +6285,8 @@ html {
   function openSheet() {
     // 每次打开都在「已提交条件」的副本上编辑：不改到 state.filters
     draftFilters = cloneFilters(state.filters);
+    // 排序同理：打开时以当前已提交排序为草稿起点
+    draftSort = state.sort || '';
     sheetMask.classList.add('show');
     filterSheet.classList.add('show');
     filterBtn.classList.add('active');
@@ -5299,6 +6306,7 @@ html {
   function closeSheet() {
     // 没点「查看结果」：草稿整份丢弃，已提交条件与列表保持原样
     draftFilters = null;
+    draftSort = null;
     sheetMask.classList.remove('show');
     filterSheet.classList.remove('show');
     filterBtn.classList.remove('active');
@@ -5329,6 +6337,10 @@ html {
 
   function renderFilters() {
     sheetBody.innerHTML = '';
+
+    // 排序组永远在最前：它是「结果怎么排」的全局设置，比具体维度更基础。
+    // 必须每次重绘都重建，否则草稿被丢弃后 chip 的 .on 会残留在面板上。
+    renderSortGroup();
 
     var pruned = false;   // 是否有「恢复进来的筛选值已不存在」被剔掉
 
@@ -5446,23 +6458,42 @@ html {
   sheetMask.addEventListener('click', closeSheet);
 
   sheetReset.addEventListener('click', function () {
-    // 草稿语义：重置只清草稿里的勾选。
+    // 草稿语义：重置只清草稿里的勾选（含排序草稿）。
     // 不能动 state.filters、更不能 reset(true) —— 原实现会顺手把视图
     // 从「收藏/最近播放」切回「全部」，而用户此时可能只是想重新勾。
     draftFilters = {};
+    draftSort = '';
     sheetBody.querySelectorAll('.chip.on').forEach(function (c) { c.classList.remove('on'); });
     Object.keys(FILTER_LABELS).forEach(updateCounter);
+    syncSortCounter();
   });
 
   sheetApply.addEventListener('click', function () {
     // 提交草稿：这一步才真正改条件并重载列表
-    state.filters = cloneFilters(draftFilters || {});
+    var nextFilters = cloneFilters(draftFilters || {});
+    var nextSort = draftSort || '';
+    var filtersChanged = filtersSignature(nextFilters) !== filtersSignature(state.filters);
+    var sortChanged = nextSort !== (state.sort || '');
+
+    state.filters = nextFilters;
+    state.sort = nextSort;
+
     sheetBody.querySelectorAll('.chip.on').forEach(function (c) { c.classList.remove('on'); });
     closeSheet();       // 提交后关闭（草稿随之丢弃）
     state.mode = 'list';
     randomBtn.classList.remove('active');
-    // 筛选是精细条件，退出「收藏/最近播放」视图避免条件叠加导致空结果
-    reset(true);
+    syncSortMarker();
+
+    // 什么都没改：不白拉一次网络（用户可能只是打开看看又点回来）
+    if (!filtersChanged && !sortChanged) {
+      saveListState();
+      return;
+    }
+
+    // 只改排序时保留「收藏/最近播放」视图：排序与视图是两个维度，
+    // 原来无条件 reset(true) 会把视图切回「全部」，用户会以为收藏被清空。
+    // 筛选变化仍按既有行为退出视图（条件叠加会得到 0 条）。
+    reset(filtersChanged);
   });
 
   /* ============================================================
@@ -5572,6 +6603,64 @@ html {
     loginError.textContent = '';
   }
 
+  /* ============================================================
+     退出登录
+
+     口令输一次就永久记住，手机端原来没有任何退出入口——
+     换口令、借人用、二手出机都退不出来。
+
+     入口放在筛选面板底部（低调的虚下划线文字按钮），
+     只在桌面端真的启用了口令时出现：没开口令时退出毫无意义。
+
+     服务端 /api/auth/logout 只是「让流程完整」，令牌是自包含的、
+     没有服务端会话表，真正的失效靠本地丢弃令牌 + 桌面端改口令。
+     所以这里不依赖接口成功与否。
+     ============================================================ */
+
+  var logoutBtn = document.getElementById('logoutBtn');
+
+  function syncAuthUi() {
+    if (logoutBtn) logoutBtn.hidden = !state.authRequired;
+  }
+
+  function doLogout() {
+    explicitLogout = true;
+    apiFetch(API + '/api/auth/logout', { method: 'POST' }).catch(function () { /* 失败也继续 */ });
+
+    setToken('');
+    // 先停掉列表自动续页，再清空 grid：
+    // 清空后页面会变短，IntersectionObserver 立刻判定「到底了」并再拉一页，
+    // 而这时令牌已经没了——那是一次必然 401 的请求（控制台一条红色报错）。
+    listToken++;              // 作废在飞 / 即将触发的分页请求
+    state.done = true;
+    state.loading = false;
+    // 与「已登录」绑定的内存状态全部作废，重新登录后走完整重建
+    filtersData = null;
+    filtersDataDbId = null;
+    state.keyword = '';
+    state.filters = {};
+    state.sort = '';
+    state.totalCount = 0;
+    state.view = '';
+    state.mode = 'list';
+    state.randomItems = null;
+    draftFilters = null;
+    draftSort = null;
+    if (searchInput) searchInput.value = '';
+    try { sessionStorage.removeItem(LIST_STATE_KEY); } catch (e) { /* 忽略 */ }
+
+    closeSheet();
+    randomBtn.classList.remove('active');
+    grid.innerHTML = '';
+    countKnown = false;        // 回到「还没加载」的占位态，别停在旧数字上
+    syncViewTabs();
+    syncSortMarker();
+    hideHistory();
+    showLogin('已退出登录');
+  }
+
+  logoutBtn.addEventListener('click', doLogout);
+
   function bootApp() {
     if (booted) return;
     booted = true;
@@ -5594,6 +6683,8 @@ html {
       // 筛选/排序同样要恢复，否则重建后条件静默消失、列表变回全量
       if (saved.filters && typeof saved.filters === 'object') restoreFilters(saved.filters);
       if (typeof saved.sort === 'string') state.sort = saved.sort;
+      // 恢复的排序要立刻反映到顶栏标记上（否则用户看到的是默认序的说明）
+      syncSortMarker();
 
       if (saved.mode === 'random' && saved.randomItems && saved.randomItems.length) {
         state.mode = 'random';
@@ -5641,6 +6732,7 @@ html {
       })
       .then(function (j) {
         if (j.token) setToken(j.token);
+        explicitLogout = false;   // 重新登录后恢复正常 401 提示
         hideLogin();
 
         // 首次登录：走正常启动流程
@@ -5687,6 +6779,9 @@ html {
     })
       .then(function (r) { return r.json(); })
       .then(function (s) {
+        // 记下「是否启用了口令」：决定筛选面板底部要不要显示退出登录
+        state.authRequired = !!s.required;
+        syncAuthUi();
         if (!s.required) {
           // 未启用口令：完全无感，直接进入
           hideLogin();
