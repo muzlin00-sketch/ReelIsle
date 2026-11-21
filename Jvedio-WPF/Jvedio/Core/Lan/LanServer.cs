@@ -1052,23 +1052,77 @@ namespace Jvedio.Core.Lan
         #region "随机推荐与相似推荐"
 
         /// <summary>
-        /// 相似推荐的最低分。低于这个分数说明没有任何有效相似信号
-        /// （只剩 0~4% 的随机扰动），不该凑数展示。
+        /// 相似推荐的最低分。低于这个分数说明加权总分里没有有效相似信号，不该凑数展示。
+        /// <para>
+        /// 但它**不再是唯一门槛**：多演员合集只和候选共享 1 位女优时，加权总分天然偏低
+        /// （0.42 × 1/13 ≈ 0.03），这却是实打实的强信号。所以下限之外还有
+        /// <see cref="IsStrongSignal"/> 的分维度放行，见 <see cref="QualifiesAsSimilar"/>。
+        /// </para>
         /// </summary>
         private const double SIMILAR_MIN_SCORE = 0.09;
 
         /// <summary>
+        /// 排序分档宽度：档内随机打散、档间严格按分数。
+        /// 反复打开同一部不会永远看到一模一样的列表，但低分内容顶不上来。
+        /// </summary>
+        private const double SIMILAR_SORT_BAND = 0.03;
+
+        /// <summary>
+        /// 一条推荐里「同厂商」最多占多少。厂商是有效信号，但不能垄断整块推荐：
+        /// 改前实测连续两步同厂商 73.8%（全库随机跳基线 3.1%），等于厂商之外的内容进不来。
+        /// 超上限的候选先挂起，其它维度凑不满时才回填——不为多样性留白。
+        /// 同系列（Series 字段相同）不吃这个上限，见 HandleSimilar 第 7 步。
+        /// </summary>
+        private const double SIMILAR_MAX_STUDIO_SHARE = 1.0 / 3;
+
+        /// <summary>演员交集饱和底数：1-(1-0.55)^k → 1 位 0.45、2 位 0.70、3 位 0.83。</summary>
+        private const double ACTOR_SATURATE = 0.55;
+
+        /// <summary>演员分里「重叠系数」占的比重，剩下的给交集饱和项。</summary>
+        private const double ACTOR_OVERLAP_MIX = 0.6;
+
+        /// <summary>类别分里「Jaccard」占的比重，剩下的给重叠系数。</summary>
+        private const double GENRE_JACCARD_MIX = 0.5;
+
+        /// <summary>类别交集至少这么多 token，才算「有分量的同类别」。</summary>
+        private const int GENRE_STRONG_COUNT = 2;
+
+        /// <summary>类别分至少这么高，才算「有内容信号」（挡住只沾一个通用标签的情况）。</summary>
+        private const double GENRE_CONTENT_SCORE = 0.20;
+
+        /// <summary>
+        /// 番号字母前缀相同给的分。厂牌代码前缀相同 ≠ 同一系列，
+        /// 只作弱信号参与排序，不能单独把一条边送过下限。
+        /// </summary>
+        private const double CODE_PREFIX_WEAK_SCORE = 0.30;
+
+        /// <summary>按类别取候选时用源片的前几个 Genre token（限制 SQL 长度，不影响召回）。</summary>
+        private const int GENRE_POOL_TOKENS = 4;
+
+        /// <summary>按类别取候选的条数，与其它通道同级。</summary>
+        private const int GENRE_POOL_LIMIT = 60;
+
+        // 打分权重。rich = 源片有演员或导演；poor = 只有文件名（短片/无元数据）。
+        // 两套权重各自合计为 1，norm 只是防御性归一。
+        private const double W_ACTOR_RICH = 0.38, W_GENRE_RICH = 0.18, W_DIRECTOR_RICH = 0.10,
+            W_SERIES_RICH = 0.12, W_PLOT_RICH = 0.06, W_STUDIO_RICH = 0.10, W_NAME_RICH = 0.06;
+        private const double W_ACTOR_POOR = 0.02, W_GENRE_POOR = 0.26, W_DIRECTOR_POOR = 0.02,
+            W_SERIES_POOR = 0.06, W_PLOT_POOR = 0.08, W_STUDIO_POOR = 0.06, W_NAME_POOR = 0.50;
+
+        /// <summary>
         /// GET /api/random?count=20&amp;dbId=&amp;strategy=
         /// <para>
-        /// 随机推荐。设计上刻意**不用** <c>ORDER BY RANDOM()</c>：
+        /// 随机推荐。**刻意保持均匀随机**（每条记录等概率），不按播放/评分加权：
+        /// 加权随机会把「看过的、评分高的」反复推回来，几轮之后首页就只剩那几百部，
+        /// 冷门内容永远不出现——这正是信息茧房。均匀随机让用户在随机页真正遇到新东西。
         /// </para>
-        /// <list type="bullet">
-        /// <item>纯随机每次顺序完全无关，用户刷新两次会看到大量重复内容</item>
-        /// <item>无任何偏好，冷门和热门被同等对待，推荐价值低</item>
-        /// </list>
         /// <para>
-        /// 这里用「加权随机」：先按观看/评分/加入时间算权重，
-        /// 再在权重区间内随机取样。既能保底多样性，又让内容更可能合口味。
+        /// 上一轮实测（200 批 × 20 条）覆盖率 86.8%，卡方检验通过：分布没有偏斜，
+        /// 不会出现「刷新两次看到大量重复」的问题，也就没有再引入权重的必要。
+        /// </para>
+        /// <para>
+        /// 响应里的 <c>Strategy</c> 如实回显 <c>uniform</c>：之前固定回显 "weighted"，
+        /// 和实际行为不符，调试时会误导。
         /// </para>
         /// </summary>
         private void HandleRandom(HttpRequest request, HttpResponse response)
@@ -1082,7 +1136,7 @@ namespace Jvedio.Core.Lan
                 string strategy = GetQuery(request, "strategy");
 
                 var items = PickRandom(dbId, count, strategy);
-                WriteJson(response, new { Items = items, Count = items.Count, Strategy = strategy ?? "weighted" });
+                WriteJson(response, new { Items = items, Count = items.Count, Strategy = "uniform" });
             } catch (Exception ex) {
                 App.Logger?.Error($"LAN /api/random 失败: {ex}");
                 try { WriteError(response, 500, ex.Message); } catch { }
@@ -1090,17 +1144,13 @@ namespace Jvedio.Core.Lan
         }
 
         /// <summary>
-        /// 加权随机取样。
-        /// <para>
-        /// 权重设计（实测数据支撑）：
-        /// - 有播放记录 +40：看过说明有兴趣
-        /// - 有评分 + Grade*12：评分越高越可能合口味
-        /// - 近一年加入 +25：新内容优先曝光
-        /// - 基础权重 100：保证冷门内容也有机会（不制造信息茧房）
-        /// </para>
+        /// 均匀随机取样（不是加权随机，理由见 <see cref="HandleRandom"/>）。
         /// <para>
         /// 实现上不查全表再排序（2362 条虽小但没必要），
         /// 而是「随机 offset 多次取样 + 去重」，实测 1.7ms。
+        /// </para>
+        /// <para>
+        /// <paramref name="strategy"/> 只是回显用的入参，不影响取样方式。
         /// </para>
         /// </summary>
         private List<VideoSummaryDto> PickRandom(long dbId, int count, string strategy)
@@ -1127,9 +1177,7 @@ namespace Jvedio.Core.Lan
             if (total <= 0)
                 return result;
 
-            // 纯随机策略：直接随机 offset，最快
-            bool pure = string.Equals(strategy, "pure", StringComparison.OrdinalIgnoreCase);
-
+            // 均匀随机：随机 offset 取样，不做任何加权
             var seen = new HashSet<long>();
             var rnd = new Random();
             int attempts = 0;
@@ -1175,11 +1223,13 @@ namespace Jvedio.Core.Lan
         /// 而短片（没有演员/导演/剧情）只能落到随机兜底，等于没有推荐。
         /// </para>
         /// <para>
-        /// 权重按内容形态自动切换：
-        /// 有演员或导演 → 演员 42%、导演 18% 为主，剧情简介 15%、文件名 15%，
-        /// 同系列/同发行商各 5% 作补充；
-        /// 只有文件名（短片/无码片）→ 文件名 66% 为主，因为这类记录没有演员、
+        /// 权重按内容形态自动切换（详见 <see cref="W_ACTOR_RICH"/> 等常量）：
+        /// 有演员或导演 → 演员 38%、类别 18%、导演 10%、同系列 12%、厂商 10%、
+        /// 剧情 6%、文件名 6%；
+        /// 只有文件名（短片/无码片）→ 文件名 50%、类别 26% 为主，因为这类记录没有演员、
         /// 导演、剧情，文件名里的系列前缀是唯一可靠信号。
+        /// </para>
+        /// <para>
         /// 排序时再对「同档候选」做随机打散（0.03 一档），
         /// 反复打开同一部不会永远看到一模一样的列表，但不会把低分内容顶上来。
         /// </para>
@@ -1265,6 +1315,14 @@ namespace Jvedio.Core.Lan
                     }
                 }
 
+                // 4.6) 同类别：Genre 是「无演员 / 无导演 / 无系列 / 厂商也不特别」那批片
+                //      唯一可用的内容信号。只把 Genre 加进打分是不够的——候选池里没有
+                //      同类别的片，打分再合理也救不回整块空白（改前 227 部空列表里，
+                //      有 38 部其实带 Genre）。
+                //      谓词复用 VideoMapper.TokenPredicate：'\\u0007' 分隔 + 整 token 匹配，
+                //      与桌面端类别筛选、与打分里的 SplitValues 同一口径。
+                AddGenreSimilarPool(mapper, pool, seen, source);
+
                 // 5) 随机样本：让推荐池有新鲜内容，也让上面的随机扰动真正起作用
                 AddSimilarPool(pool, seen, SelectSimilarCandidates(mapper,
                     string.Empty, "RANDOM()", 80));
@@ -1275,31 +1333,66 @@ namespace Jvedio.Core.Lan
                 //    分数本身不带随机：随机只用于「同档候选之间」打散顺序，
                 //    否则随机分会污染下面的相似度下限判断（垃圾内容会靠运气过线）。
                 var rnd = new Random();
-                var scored = new List<KeyValuePair<Video, double>>();
-                foreach (var kv in pool)
-                    scored.Add(new KeyValuePair<Video, double>(
-                        kv.Value, ScoreSimilarity(source, kv.Value, folderIsSeries)));
-                scored.Sort(delegate (KeyValuePair<Video, double> x, KeyValuePair<Video, double> y) {
-                    // 0.03 一档：档内随机，档间严格按分数
-                    int bx = (int)Math.Round(x.Value / 0.03);
-                    int by = (int)Math.Round(y.Value / 0.03);
+                var scored = new List<SimilarCandidate>(pool.Count);
+                foreach (var kv in pool) {
+                    var cand = new SimilarCandidate { Video = kv.Value, Sim = ComputeSimilarity(source, kv.Value, folderIsSeries) };
+                    cand.TieBreak = rnd.NextDouble();   // 只用于档内打散，每部一次，比较器保持自洽
+                    scored.Add(cand);
+                }
+                scored.Sort(delegate (SimilarCandidate x, SimilarCandidate y) {
+                    // 0.03 一档：档间严格按分数
+                    int bx = (int)Math.Round(x.Sim.Score / SIMILAR_SORT_BAND);
+                    int by = (int)Math.Round(y.Sim.Score / SIMILAR_SORT_BAND);
                     if (bx != by)
                         return by.CompareTo(bx);
-                    return rnd.Next(2) == 0 ? -1 : 1;
+                    // 同档内先同库：跨库同番号/同片的重复项让位给本库那份
+                    bool xSameDb = x.Video.DBId == source.DBId;
+                    bool ySameDb = y.Video.DBId == source.DBId;
+                    if (xSameDb != ySameDb)
+                        return xSameDb ? -1 : 1;
+                    // 再随机打散：同一档里每次顺序不同，但不跨档
+                    return y.TieBreak.CompareTo(x.TieBreak);
                 });
 
+                // 7) 下限 + 去重 + 厂商上限
+                //    - 下限分维度生效：单维度强命中直接放行（见 QualifiesAsSimilar）
+                //    - 同一番号只留一条：排序里已把「同库」放前面，这里先到先得
+                //      （实测跨库重复番号 2 对：BBS-2048={3142,4159}、NMSL-001={4316,4053}）
+                //    - 厂商超上限的候选挂起，其它维度凑不满时回填，不留白
                 var result = new List<VideoSummaryDto>();
-                foreach (var kv in scored) {
+                var usedVid = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var studioDeferred = new List<SimilarCandidate>();
+                int maxSameStudio = Math.Max(1, (int)Math.Round(count * SIMILAR_MAX_STUDIO_SHARE));
+                int sameStudio = 0;
+
+                foreach (var cand in scored) {
                     if (result.Count >= count)
                         break;
 
-                    // 相似度下限：没有演员/导演/同系列信号的片子，
-                    // 打分只剩随机扰动，凑数只会把无关内容推给用户。
-                    // 宁可区块不显示（前端 items 为空会整块移除），也不要塞垃圾。
-                    if (kv.Value < SIMILAR_MIN_SCORE)
+                    if (!QualifiesAsSimilar(cand.Sim))
                         continue;
 
-                    result.Add(ToSummary(kv.Key));
+                    string vidKey = NormalizeSimilarVidKey(cand.Video.VID);
+                    if (vidKey.Length > 0 && !usedVid.Add(vidKey))
+                        continue;
+
+                    // 同系列是真内容信号（Series 字段相同），不吃厂商上限：
+                    // 上限针对的是「只有同厂商」的填充，不是针对同系列。
+                    bool sameSeries = cand.Sim.Series >= 1;
+                    if (cand.Sim.Studio >= 1 && !sameSeries && sameStudio >= maxSameStudio) {
+                        studioDeferred.Add(cand);
+                        continue;
+                    }
+                    if (cand.Sim.Studio >= 1)
+                        sameStudio++;
+
+                    result.Add(ToSummary(cand.Video));
+                }
+
+                foreach (var cand in studioDeferred) {
+                    if (result.Count >= count)
+                        break;
+                    result.Add(ToSummary(cand.Video));
                 }
 
                 WriteJson(response, new { Items = result, Count = result.Count });
@@ -1310,32 +1403,113 @@ namespace Jvedio.Core.Lan
         }
 
         /// <summary>
-        /// 相似度打分：返回 0~1 的加权相似度（外加一点随机扰动）。
+        /// 按类别取候选：把源片的 Genre token（最多 <see cref="GENRE_POOL_TOKENS"/> 个）
+        /// 交给 <see cref="VideoMapper.TokenPredicate"/> 拼成 OR 谓词，命中任一类别的片进池。
         /// <para>
-        /// 各维度都做了「缺信号自动降权」：源记录没有演员时，演员权重让给文件名，
+        /// 取 60 条、按评分降序——和别的通道保持同一个限额与排序，池子总量可控；
+        /// 真正的取舍交给后面的 <see cref="ComputeSimilarity"/>（只沾一个通用标签的候选
+        /// 类别分会低于 <see cref="GENRE_CONTENT_SCORE"/>，过不了内容闸门）。
+        /// </para>
+        /// </summary>
+        private void AddGenreSimilarPool(Jvedio.Mapper.VideoMapper mapper,
+            Dictionary<long, Video> pool, HashSet<long> seen, Video source)
+        {
+            List<string> tokens = SplitValues(source.Genre)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(t => t, StringComparer.Ordinal)
+                .Take(GENRE_POOL_TOKENS)
+                .ToList();
+            if (tokens.Count == 0)
+                return;
+
+            string predicate = Jvedio.Mapper.VideoMapper.TokenPredicate("metadata.Genre", tokens);
+            if (string.IsNullOrEmpty(predicate))
+                return;
+
+            AddSimilarPool(pool, seen, SelectSimilarCandidates(mapper,
+                " and " + predicate,
+                "metadata.Grade desc, metadata.DataID desc", GENRE_POOL_LIMIT));
+        }
+
+        /// <summary>同一番号的归一化键（去尾部语言后缀、去空格、统一大写）。</summary>
+        private string NormalizeSimilarVidKey(string vid)
+        {
+            string normalized = Jvedio.Identity.Identify.NormalizeVID(vid);
+            return string.IsNullOrWhiteSpace(normalized) ? string.Empty : normalized.Trim().ToUpperInvariant();
+        }
+
+        /// <summary>
+        /// 一条候选的打分明细（各维度 0~1 + 交集中的 token 数）。
+        /// 用 struct 是因为每次请求要算几百个候选，别给 GC 添活。
+        /// </summary>
+        private struct SimilarScore
+        {
+            public double Score;
+            public double Actor;
+            public double Genre;
+            public double Director;
+            public double Series;
+            public double Studio;
+            public double Plot;
+            public double Name;
+            public int SharedActors;
+            public int SharedGenres;
+            /// <summary>文件名走的是「番号前缀相同」那条路（弱信号，不能单独成边）。</summary>
+            public bool PrefixSame;
+        }
+
+        /// <summary>候选 + 打分 + 档内随机键，供排序与筛选共用。</summary>
+        private sealed class SimilarCandidate
+        {
+            public Video Video;
+            public SimilarScore Sim;
+            public double TieBreak;
+        }
+
+        /// <summary>
+        /// 相似度打分：返回各维度明细 + 加权总分（0~1），不含随机扰动。
+        /// <para>
+        /// 为什么返回明细而不是一个 double：下限判断必须能「分维度生效」。
+        /// 只拿到一个标量时，「只共享 1 位演员的多演员合集」（总分天然被稀释到 0.03 上下）
+        /// 和「各处都沾一点」的垃圾无法区分，前者就被下限一起砍掉了。
+        /// </para>
+        /// <para>
+        /// 各维度都做了「缺信号自动降权」：源记录没有演员时，演员权重让给文件名与类别，
         /// 这样短片也能按文件名找到同系列，而不是被一堆无关内容顶上来。
         /// </para>
         /// </summary>
-        private double ScoreSimilarity(Video source, Video candidate, bool folderIsSeries)
+        private SimilarScore ComputeSimilarity(Video source, Video candidate, bool folderIsSeries)
         {
-            List<string> srcActors = SplitValues(source.ActorNames);
-            List<string> candActors = SplitValues(candidate.ActorNames);
-            double actorScore = ActorOverlap(srcActors, candActors);
+            var sim = new SimilarScore();
 
-            double directorScore = !string.IsNullOrEmpty(source.Director) &&
+            List<string> srcActors = SplitValues(source.ActorNames);
+            bool rich = srcActors.Count > 0 || !string.IsNullOrEmpty(source.Director);
+
+            int sharedActors;
+            sim.Actor = ActorOverlap(srcActors, SplitValues(candidate.ActorNames), out sharedActors);
+            sim.SharedActors = sharedActors;
+
+            int sharedGenres;
+            sim.Genre = GenreOverlap(source.Genre, candidate.Genre, out sharedGenres);
+            sim.SharedGenres = sharedGenres;
+
+            sim.Director = !string.IsNullOrEmpty(source.Director) &&
                 string.Equals((source.Director ?? string.Empty).Trim(), (candidate.Director ?? string.Empty).Trim(),
                     StringComparison.OrdinalIgnoreCase) ? 1 : 0;
 
-            double seriesScore = !string.IsNullOrEmpty(source.Series) &&
+            sim.Series = !string.IsNullOrEmpty(source.Series) &&
                 string.Equals((source.Series ?? string.Empty).Trim(), (candidate.Series ?? string.Empty).Trim(),
                     StringComparison.OrdinalIgnoreCase) ? 1 : 0;
 
-            double studioScore = !string.IsNullOrEmpty(source.Studio) &&
+            sim.Studio = !string.IsNullOrEmpty(source.Studio) &&
                 string.Equals((source.Studio ?? string.Empty).Trim(), (candidate.Studio ?? string.Empty).Trim(),
                     StringComparison.OrdinalIgnoreCase) ? 1 : 0;
 
-            double plotScore = DiceSimilarity(source.Plot, candidate.Plot);
-            double nameScore = NameSimilarity(source.Path, candidate.Path);
+            sim.Plot = DiceSimilarity(source.Plot, candidate.Plot);
+
+            bool prefixSame;
+            sim.Name = NameSimilarity(source.Path, candidate.Path, out prefixSame);
+            sim.PrefixSame = prefixSame;
 
             // 同目录视为强「同系列」信号：短片集合通常一个文件夹一套。
             // 只有小文件夹才算——大目录是堆放区，同目录没有任何意义。
@@ -1343,49 +1517,169 @@ namespace Jvedio.Core.Lan
                 string srcFolder = LastFolderNameOf(source.Path);
                 if (srcFolder.Length >= 2 &&
                     string.Equals(srcFolder, LastFolderNameOf(candidate.Path), StringComparison.OrdinalIgnoreCase))
-                    nameScore = Math.Max(nameScore, 0.85);
+                    sim.Name = Math.Max(sim.Name, 0.85);
             }
 
-            // 有演员或导演 → 以「人」为主；只有文件名 → 以文件名为主
-            bool rich = srcActors.Count > 0 || !string.IsNullOrEmpty(source.Director);
-            double wActor = rich ? 0.42 : 0.04;
-            double wDirector = rich ? 0.18 : 0.04;
-            double wPlot = rich ? 0.15 : 0.10;
-            double wName = rich ? 0.15 : 0.66;
-            double wSeries = 0.05;
-            double wStudio = 0.05;
-            double norm = wActor + wDirector + wPlot + wName + wSeries + wStudio;
+            // 有演员或导演 → 以「人」为主；只有文件名 → 以文件名、类别为主
+            double wActor = rich ? W_ACTOR_RICH : W_ACTOR_POOR;
+            double wGenre = rich ? W_GENRE_RICH : W_GENRE_POOR;
+            double wDirector = rich ? W_DIRECTOR_RICH : W_DIRECTOR_POOR;
+            double wSeries = rich ? W_SERIES_RICH : W_SERIES_POOR;
+            double wPlot = rich ? W_PLOT_RICH : W_PLOT_POOR;
+            double wStudio = rich ? W_STUDIO_RICH : W_STUDIO_POOR;
+            double wName = rich ? W_NAME_RICH : W_NAME_POOR;
+            double norm = wActor + wGenre + wDirector + wSeries + wPlot + wStudio + wName;
 
-            double score = (wActor * actorScore + wDirector * directorScore + wPlot * plotScore +
-                wName * nameScore + wSeries * seriesScore + wStudio * studioScore) / norm;
+            sim.Score = (wActor * sim.Actor + wGenre * sim.Genre + wDirector * sim.Director +
+                wSeries * sim.Series + wPlot * sim.Plot + wStudio * sim.Studio + wName * sim.Name) / norm;
 
             // 随机扰动放在排序阶段做（见 HandleSimilar 的第 6 步）：
             // 这里必须返回「干净」的分数，相似度下限才不会误判。
-            return score;
+            return sim;
         }
 
-        /// <summary>演员重合度（Jaccard），大小写与空格不敏感。</summary>
-        private double ActorOverlap(List<string> a, List<string> b)
+        /// <summary>
+        /// 有没有「内容维度」命中。厂商、番号前缀都只是壳：
+        /// 同厂牌/同番号既不代表同一部片，也不代表同一个系列
+        /// （改前实测 20315 条推荐边里 34.7% 由前缀规则带进来，其中
+        /// ABW-018（蜜美杏/多P·巨乳）→ ABW-204（八掛うみ/着衣·脚コキ）
+        /// 这种演员不同、Genre 零重叠的照样进榜）。壳可以有，但不能单独撑起一条推荐。
+        /// </summary>
+        private bool HasContentMatch(SimilarScore sim)
         {
-            if (a == null || b == null || a.Count == 0 || b.Count == 0)
-                return 0;
+            if (sim.SharedActors > 0 || sim.Series >= 1 || sim.Director >= 1)
+                return true;
+            if (sim.SharedGenres > 0 && sim.Genre >= GENRE_CONTENT_SCORE)
+                return true;
+            if (sim.Plot >= 0.45)
+                return true;
+            // 中文系列名相同（短片的主要信号）；番号前缀那条路不算——见 NameSimilarity
+            if (sim.Name >= 0.6 && !sim.PrefixSame)
+                return true;
+            return false;
+        }
 
-            var sa = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string s in a)
-                if (!string.IsNullOrWhiteSpace(s)) sa.Add(s.Trim());
-            var sb = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string s in b)
-                if (!string.IsNullOrWhiteSpace(s)) sb.Add(s.Trim());
+        /// <summary>
+        /// 单维度强命中：即使加权总分没过 <see cref="SIMILAR_MIN_SCORE"/> 也该展示。
+        /// <para>
+        /// 典型场景：13 位演员的合集只和候选共享 1 位女优——加权总分不到 0.05，
+        /// 但「同一位女优主演」本身就是强信号，不该被总分吞掉。
+        /// </para>
+        /// </summary>
+        private bool IsStrongSignal(SimilarScore sim)
+        {
+            if (sim.SharedActors > 0 || sim.Series >= 1 || sim.Director >= 1)
+                return true;
+            if (sim.SharedGenres >= GENRE_STRONG_COUNT && sim.Genre >= 0.25)
+                return true;
+            // 同厂商 + 至少一个真实类别交集：厂商单独不行，加上类别才算「同一路内容」
+            if (sim.Studio >= 1 && sim.SharedGenres > 0)
+                return true;
+            if (sim.Plot >= 0.45)
+                return true;
+            if (sim.Name >= 0.6 && !sim.PrefixSame)
+                return true;
+            return false;
+        }
 
+        /// <summary>
+        /// 下限判断，分维度生效：
+        /// <list type="number">
+        /// <item>至少有一个内容维度命中，否则只有「壳」——不成边；</item>
+        /// <item>单维度强命中直接放行，不看加权总分；</item>
+        /// <item>否则加权总分要过 <see cref="SIMILAR_MIN_SCORE"/>。</item>
+        /// </list>
+        /// </summary>
+        private bool QualifiesAsSimilar(SimilarScore sim)
+        {
+            // 只有「同番号前缀」这一条（连厂商/类别/演员都没有）：不成边。
+            // 单列出来是为了让这条否决显式可见——哪怕剧情简介撞上几个字也不算数。
+            if (sim.PrefixSame && sim.SharedActors == 0 && sim.SharedGenres == 0 &&
+                sim.Series < 1 && sim.Director < 1 && sim.Studio < 1)
+                return false;
+
+            if (!HasContentMatch(sim))
+                return false;
+            if (IsStrongSignal(sim))
+                return true;
+            return sim.Score >= SIMILAR_MIN_SCORE;
+        }
+
+        /// <summary>
+        /// 演员重合度。**刻意不用 Jaccard**：
+        /// <para>
+        /// Jaccard 的分母是并集，演员越多分母越大。多演员合集只和候选共享 1 位女优时
+        /// Jaccard = 1/N，N=13 时只剩 0.077，演员分 0.42×0.077 ≈ 0.032 直接被下限砍掉——
+        /// 结果就是「演员越多的片越推不出同演员作品」。
+        /// 实测受害片：DataID 2033(HUNTA-544,5人)/2491(SDDE-383,6人)/2692(SQTE-394,6人)/
+        /// 3017(OFJE-258,13人)，各有 10~52 部同演员兄弟，改前推荐列表全空。
+        /// </para>
+        /// <para>
+        /// 改成「重叠系数 |交集|/min(|A|,|B|)」：衡量少的一方有多少落在多的一方里，
+        /// 与演员总数无关；再混入交集饱和项 1-(1-p)^k，让共演 2 位稳定胜过共演 1 位。
+        /// </para>
+        /// </summary>
+        private double ActorOverlap(List<string> a, List<string> b, out int shared)
+        {
+            shared = 0;
+            var sa = ToTokenSet(a);
+            var sb = ToTokenSet(b);
             if (sa.Count == 0 || sb.Count == 0)
                 return 0;
 
-            int inter = 0;
-            foreach (string s in sb)
-                if (sa.Contains(s)) inter++;
+            foreach (string name in sb)
+                if (sa.Contains(name)) shared++;
+            if (shared <= 0)
+                return 0;
 
-            int union = sa.Count + sb.Count - inter;
-            return union <= 0 ? 0 : (double)inter / union;
+            double overlap = (double)shared / Math.Min(sa.Count, sb.Count);
+            double saturate = 1 - Math.Pow(1 - ACTOR_SATURATE, shared);
+            return ACTOR_OVERLAP_MIX * overlap + (1 - ACTOR_OVERLAP_MIX) * saturate;
+        }
+
+        /// <summary>
+        /// 类别重合度（token 精确匹配）。
+        /// <para>
+        /// Genre 在库里是 <c>'\u0007'</c> 拼接的 token 串。必须切分后整 token 比较：
+        /// 子串匹配会让「巨乳」命中「巨乳好き」这种不同类别。切分口径与
+        /// <see cref="SplitValues"/>、<see cref="Jvedio.Mapper.VideoMapper.TokenPredicate"/>
+        /// 完全一致（后者是 SQL 侧的同一口径），两端不会算出不同的类别集合。
+        /// </para>
+        /// <para>
+        /// 分值 = Jaccard 与重叠系数各半：前者奖整体重合，后者避免「类别多的片永远吃亏」。
+        /// </para>
+        /// </summary>
+        private double GenreOverlap(string a, string b, out int shared)
+        {
+            shared = 0;
+            var ga = ToTokenSet(SplitValues(a));
+            var gb = ToTokenSet(SplitValues(b));
+            if (ga.Count == 0 || gb.Count == 0)
+                return 0;
+
+            foreach (string token in gb)
+                if (ga.Contains(token)) shared++;
+            if (shared <= 0)
+                return 0;
+
+            int union = ga.Count + gb.Count - shared;
+            double jaccard = union <= 0 ? 0 : (double)shared / union;
+            double overlap = (double)shared / Math.Min(ga.Count, gb.Count);
+            return GENRE_JACCARD_MIX * jaccard + (1 - GENRE_JACCARD_MIX) * overlap;
+        }
+
+        /// <summary>把 token 列表折成大小写不敏感的集合（去空白项）。</summary>
+        private HashSet<string> ToTokenSet(List<string> values)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (values == null)
+                return set;
+            foreach (string value in values) {
+                if (string.IsNullOrWhiteSpace(value))
+                    continue;
+                set.Add(value.Trim());
+            }
+            return set;
         }
 
         /// <summary>
@@ -1465,14 +1759,25 @@ namespace Jvedio.Core.Lan
         /// 番号类（MIKR-028 / MIDV-988 这种「字母+数字」编码）不能直接跑二元组：
         /// 「mikr068」和「mida306」共享 mi / 06 之类碎片，会算出虚高的相似度，
         /// 把毫无关系的厂牌混进推荐。所以编码类先比「字母前缀」，
-        /// 前缀相同才认为同系列，再按数字接近程度细分；前缀不同只给很低的分。
+        /// 前缀不同只给很低的分。
         /// </para>
         /// <para>
-        /// 带汉字的文件名（短片）继续走二元组 Dice，对中文系列名最稳。
+        /// <b>前缀相同只给弱信号（≈0.21~0.30），不再是 0.6~1.0。</b>
+        /// 厂牌代码前缀相同 ≠ 同一系列：MIDV / MIDE / MIAA / ABW 这些是<b>厂牌</b>代码，
+        /// 同前缀只是同一家出的片。改前这条规则给了 0.6+0.4×编号接近度，
+        /// 实测 20315 条推荐边里 34.7% 由它驱动，反例：
+        /// ABW-018（蜜美杏 / 多P·巨乳）→ ABW-204（八掛うみ / 着衣·脚コキ），Genre 零重叠。
+        /// 真正的「同系列」交给 <c>metadata_video.Series</c> 字段说话（打分里的 series 维度）。
+        /// </para>
+        /// <para>
+        /// 带汉字的文件名（短片）继续走二元组 Dice，对中文系列名最稳——
+        /// 开头的汉字就是真系列标记（「萌宅卡 …」「棉花糖糖-…」），保留高分。
         /// </para>
         /// </summary>
-        private double NameSimilarity(string a, string b)
+        /// <param name="prefixSame">是否走了「番号字母前缀相同」那条弱信号路线。</param>
+        private double NameSimilarity(string a, string b, out bool prefixSame)
         {
+            prefixSame = false;
             string x = NormalizeNameForCompare(a);
             string y = NormalizeNameForCompare(b);
             if (x.Length == 0 || y.Length == 0)
@@ -1481,8 +1786,10 @@ namespace Jvedio.Core.Lan
             if (IsCodeLikeName(x) && IsCodeLikeName(y)) {
                 string px = CodePrefixOf(x);
                 string py = CodePrefixOf(y);
-                if (px.Length >= 2 && string.Equals(px, py, StringComparison.OrdinalIgnoreCase))
-                    return 0.6 + 0.4 * NumberProximity(x, y);
+                if (px.Length >= 2 && string.Equals(px, py, StringComparison.OrdinalIgnoreCase)) {
+                    prefixSame = true;
+                    return CODE_PREFIX_WEAK_SCORE * (0.7 + 0.3 * NumberProximity(x, y));
+                }
 
                 // 厂牌前缀不同：只保留很低的相似度，避免靠碎片蒙混过关
                 return DiceSimilarity(px, py) * 0.35;

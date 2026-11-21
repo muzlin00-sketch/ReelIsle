@@ -53,7 +53,16 @@ namespace Jvedio.Entity.Dto
         /// <summary>标签戳名称列表（HD、中文字幕等）</summary>
         public List<string> Tags { get; set; } = new List<string>();
 
-        /// <summary>类别</summary>
+        /// <summary>
+        /// 类别 token 列表。
+        /// <para>
+        /// 来源是库里的 <c>metadata.Genre</c>：以 <c>'\u0007'</c>（<c>ConstValues.Separator</c>）
+        /// 拼接的一串 token，这里已按同一分隔符切分。
+        /// 「相似推荐」的类别维度就用这份 token 做<b>整 token 精确匹配</b>
+        /// （见 <c>LanServer.GenreOverlap</c>），所以前端不要再按逗号/子串二次切分——
+        /// 子串匹配会让「巨乳」命中「巨乳好き」这种不同类别。
+        /// </para>
+        /// </summary>
         public List<string> Genres { get; set; } = new List<string>();
 
         /// <summary>演员名列表</summary>
