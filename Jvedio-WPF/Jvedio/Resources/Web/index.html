@@ -335,6 +335,12 @@ html {
   user-select: none;
   -webkit-touch-callout: none;
   -webkit-tap-highlight-color: transparent;
+  /* 屏幕外的卡片跳过布局与绘制：长列表里只有视口附近的卡片真正参与渲染，
+     未进视口的骨架也不再占主线程（配合下面 shimmer 的 transform 动画）。
+     contain-intrinsic-size 的 315px 是 390×844、两列时实测的卡片高度；
+     auto 关键字让渲染过的卡片记住自己的真实高度，滚回来时不会抖。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 315px;
 }
 .card:active { transform: scale(.97); }
 
@@ -367,14 +373,19 @@ html {
   content: '';
   position: absolute;
   inset: 0;
-  background: linear-gradient(90deg, var(--bg-subtle) 25%, #EFEFEA 50%, var(--bg-subtle) 75%);
-  background-size: 200% 100%;
+  /* 微光只动 transform：background-position 不可合成，走主线程重绘，
+     一页 30 张同时起步就够把主线程占满。底色仍由 .card-cover 的
+     background 提供，这里只叠一条半透明白色高光扫过去。 */
+  background: linear-gradient(90deg,
+    rgba(255,255,255,0) 0%,
+    rgba(255,255,255,.62) 50%,
+    rgba(255,255,255,0) 100%);
   animation: shimmer 1.4s infinite;
 }
 .card-cover.ready::before { display: none; }
 @keyframes shimmer {
-  0%   { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
 }
 
 /* 缺图占位：短视频等记录本就没有封面 */
@@ -402,11 +413,11 @@ html {
   font-size: 11px;
   padding: 1px 6px;
   border-radius: var(--r-sm);
+  /* 底色 92% 不透明，模糊几乎看不出来，却让每个带标签的卡片
+     多一层 backdrop-filter；一屏 30–60 个纯属白烧合成成本。 */
   background: rgba(255,255,255,.92);
   color: var(--tag-fg);
   font-weight: 500;
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
 }
 
 .card-info {
@@ -910,7 +921,10 @@ html {
   background: var(--bg-base);
   border-radius: 18px 18px 0 0;
   padding: 0 var(--sp-4) calc(var(--sp-4) + var(--safe-bottom));
+  /* 先写 vh 兜底，再写 dvh：iOS 地址栏展开时 100vh 比可视区高，
+     贴底面板的顶部（标题/重置）会被推出屏幕。 */
   max-height: 70vh;
+  max-height: 70dvh;
   display: flex;
   flex-direction: column;
   transform: translateY(100%);
@@ -1238,7 +1252,11 @@ html {
   /* 让点击穿透到 video 之外，仅控件本身接收事件 */
   pointer-events: none;
 }
-.vc.hidden { opacity: 0; }
+/* 控件淡出后必须同时不可点：.vc-bottom / .vc-top 自己写了
+   pointer-events: auto，只压父级挡不住它们——底部 58px 会变成
+   「看不见但能点」的死区，点屏幕下方会误触播放/倍速/全屏。 */
+.vc.hidden { opacity: 0; pointer-events: none; }
+.vc.hidden * { pointer-events: none; }
 
 .vc-top {
   display: none;   /* 非全屏时由页面自身的 player-head 承担标题与返回 */
@@ -1312,7 +1330,11 @@ html {
 .vc-buffer {
   position: absolute;
   left: 0; top: 0; bottom: 0;
-  width: 0;
+  /* 与 .vc-played 同构：铺满轨道，进度靠 scaleX 表达。
+     原来每 tick 改 width 会触发 layout。 */
+  width: 100%;
+  transform: scaleX(0);
+  transform-origin: left center;
   border-radius: 2px;
   background: rgba(255,255,255,.32);
 }
@@ -1331,17 +1353,23 @@ html {
 .vc-thumb {
   position: absolute;
   top: 50%;
+  left: 0;
   width: 13px;
   height: 13px;
   margin-left: -6.5px;
   border-radius: 50%;
   background: #fff;
-  transform: translateY(-50%) scale(0);
+  /* 位置用 --x（像素）经 translateX 表达：left 百分比每 tick 触发 layout，
+     transform 只走合成。JS 只改写 --x，缩放仍由下面的 hover/dragging 规则控制。 */
+  --x: 0px;
+  transform: translateX(var(--x)) translateY(-50%) scale(0);
   transition: transform .16s ease;
   box-shadow: 0 1px 5px rgba(0,0,0,.5);
 }
 .vc-progress:hover .vc-thumb,
-.vc-progress.dragging .vc-thumb { transform: translateY(-50%) scale(1); }
+.vc-progress.dragging .vc-thumb { transform: translateX(var(--x)) translateY(-50%) scale(1); }
+/* 拖动中不要过渡：位置每帧跟着手指走，160ms 缓动会让滑块明显滞后于手指 */
+.vc-progress.dragging .vc-thumb { transition: none; }
 
 /* 拖动时显示的时间气泡 */
 .vc-bubble {
@@ -1520,6 +1548,7 @@ html {
   color: #C9C6C1;
   font-size: var(--fs-caption);
   max-height: 34vh;
+  max-height: 34dvh;
   /* 同为 flex 子项，min-height:auto 会让 max-height 失效（撑破布局），
      设 0 后才会真正在 34vh 处截断并内部滚动。 */
   min-height: 0;
@@ -1617,7 +1646,9 @@ html {
   position: fixed;
   left: 0; right: 0; bottom: 0;
   z-index: 250;
+  /* 同 .cast-sheet：vh 兜底 + dvh 修正 iOS 地址栏展开时的贴底溢出。 */
   max-height: 82vh;
+  max-height: 82dvh;
   display: flex;
   flex-direction: column;
   background: var(--bg-raised);
@@ -1972,22 +2003,8 @@ html {
   font-weight: 600;
 }
 
-/* 卡片上的收藏角标 */
-.card-fav {
-  position: absolute;
-  top: var(--sp-2);
-  right: var(--sp-2);
-  width: 22px;
-  height: 22px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: rgba(255,255,255,.9);
-  color: #C9A961;
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
-}
-.card-fav svg { width: 13px; height: 13px; }
+/* 卡片上的收藏角标 —— 已删除：JS 从未创建 .card-fav，
+   留着一份带 backdrop-filter 的死样式只会被后来人复用。 */
 
 /* ============================================================
    登录遮罩
@@ -2518,12 +2535,21 @@ html {
     return s.trim() || null;
   }
 
+  /* 进度条收尾定时器的句柄（见 showProgress，必须能被新请求取消） */
+  var progressOffTimer = null;
+
   function showProgress(on) {
+    // 上一次的收尾定时器必须先取消：连续加载时旧定时器到点会把 active
+    // 摘掉、width 归 0，而这时新请求还在飞，进度条提前消失。
+    clearTimeout(progressOffTimer);
     progressBar.classList.toggle('active', on);
     if (on) progressBar.style.width = '30%';
     else {
       progressBar.style.width = '100%';
-      setTimeout(function () { progressBar.classList.remove('active'); progressBar.style.width = '0'; }, 280);
+      progressOffTimer = setTimeout(function () {
+        progressBar.classList.remove('active');
+        progressBar.style.width = '0';
+      }, 280);
     }
   }
 
@@ -2537,6 +2563,49 @@ html {
    * 或者因为 state.page 已被新请求推进而漏掉一页。
    */
   var listToken = 0;
+
+  /* ---------- 已渲染卡片上限 ---------- */
+
+  /**
+   * 列表最多保留多少张已渲染的卡片。
+   *
+   * 依据：390×844 手机、两列网格，实测单卡约 310px 高、一屏约 2 行 = 4 张，
+   * 60 张 ≈ 15 屏，够往回翻 2 页（一页 30 张）。
+   * 原来只追加不回收：滚到库尾（2368 部 = 79 页）约 2.4 万节点、
+   * 7104 个监听、2368 张 img 常驻，越滚越卡。
+   */
+  var MAX_CARDS = 60;
+
+  /**
+   * 把超出上限的最旧卡片从列表顶端移除。
+   *
+   * 必须补偿滚动位置：移除的是视口上方的内容，不补偿的话画面会整体上跳。
+   * 用「第一张保留的卡片」当锚点——记录它删除前在视口里的位置，
+   * 删除后再量一次，差值（含行距、重排）就是需要回滚的像素数。
+   *
+   * 不手动解绑事件：节点被丢弃后与监听一起回收，
+   * 也没有模块级数组持有卡片（已核对 grid 是唯一持有者）。
+   */
+  function trimCards() {
+    // 视口还在文档顶部时不回收：此时上方没有可补偿的高度，
+    // 而「恢复上次浏览位置」正是在滚动位置归零的状态下连续补页，
+    // 提前回收会把用户原本看到的位置裁掉。真正往下滚之后上限照常生效。
+    if (!window.scrollY) return;
+
+    var cards = grid.querySelectorAll('.card');
+    var extra = cards.length - MAX_CARDS;
+    if (extra <= 0) return;
+
+    var anchor = cards[extra];                     // 第一张要保留的卡片
+    var beforeTop = anchor.getBoundingClientRect().top;
+
+    for (var i = 0; i < extra; i++) {
+      cards[i].parentNode.removeChild(cards[i]);
+    }
+
+    var delta = anchor.getBoundingClientRect().top - beforeTop;
+    if (delta) window.scrollBy(0, delta);
+  }
 
   function buildUrl() {
     var u = API + '/api/videos?page=' + state.page + '&pageSize=' + PAGE_SIZE;
@@ -2598,6 +2667,8 @@ html {
           grid.appendChild(el('div', 'empty', '没有找到内容'));
         } else {
           items.forEach(function (item) { grid.appendChild(renderCard(item)); });
+          // 追加完成之后再判定上限（随机模式不经过 loadPage，24 张一次性渲染）
+          trimCards();
         }
 
         if (myPage >= state.totalPages) {
@@ -2784,6 +2855,16 @@ html {
     // 让飞行中的详情请求作废，避免关闭后迟到响应又渲染进来
     detailToken++;
 
+    // 清空内容容器：display:none 不会让浏览器丢弃已解码位图
+    //（大封面 + 演员头像 + ≤12 张截图 + 12 张相似封面都还在内存里）。
+    // 放到显示切换之后的下一轮任务里清；期间若又打开详情（token 变了）
+    // 就放弃这次清理，避免把新内容抹掉。
+    var closedToken = detailToken;
+    setTimeout(function () {
+      if (detailToken === closedToken && !detailPage.classList.contains('show'))
+        detailBody.innerHTML = '';
+    }, 0);
+
     if (detailClosingByBack) {
       detailClosingByBack = false;
     } else {
@@ -2814,6 +2895,13 @@ html {
     detailPage.classList.remove('show');
     unlockScroll();
     currentDetail = null;
+
+    // 内容容器同样要清：display:none 不会让浏览器丢弃已解码位图。
+    // 代次守卫：期间若又打开了详情，detailToken 会变，就放弃这次清理。
+    var closedToken = ++detailToken;
+    setTimeout(function () {
+      if (detailToken === closedToken) detailBody.innerHTML = '';
+    }, 0);
 
     setTimeout(function () {
       openPlayer(id, true);   // replaceHistory=true：复用详情页那条历史
@@ -3098,6 +3186,18 @@ html {
     return h > 0 ? h + ':' + mm + ':' + ss : mm + ':' + ss;
   }
 
+  /**
+   * 给 elem 注册监听并留一份登记表。
+   *
+   * 只 addEventListener 不存引用，releaseVideo 里就没有任何办法解绑；
+   * 这些闭包抓着 video、控件树和整份详情数据，播放页关掉后仍然可达。
+   * 登记在元素本身上（不是模块级数组），换片时旧 video 各自带走自己的那份。
+   */
+  function onVideo(elem, type, fn, opts) {
+    elem.addEventListener(type, fn, opts);
+    (elem._vcListeners || (elem._vcListeners = [])).push([type, fn, opts]);
+  }
+
   function buildControls(video, d) {
     var vc = el('div', 'vc');
 
@@ -3198,10 +3298,14 @@ html {
     function updateProgress() {
       var dur = video.duration;
       var cur = video.currentTime;
+      // 先读后写：clientWidth 会触发样式/布局计算，必须在写 style 之前读，
+      // 否则每 tick 都在「写 → 读 → 写」之间来回抖（layout thrashing）。
+      var trackW = track.clientWidth;
       if (isFinite(dur) && dur > 0) {
-        var pct = (cur / dur) * 100;
-        played.style.transform = 'scaleX(' + (pct / 100) + ')';
-        thumb.style.left = pct + '%';
+        var ratio = Math.max(0, Math.min(1, cur / dur));
+        played.style.transform = 'scaleX(' + ratio + ')';
+        // 滑块位置用 --x + translateX 表达，不再写 left 百分比（layout 属性）
+        thumb.style.setProperty('--x', (ratio * trackW) + 'px');
       }
       curEl.textContent = fmtTime(cur);
       durEl.textContent = isFinite(dur) ? fmtTime(dur) : '--:--';
@@ -3210,26 +3314,34 @@ html {
       try {
         if (video.buffered.length > 0 && isFinite(dur) && dur > 0) {
           var end = video.buffered.end(video.buffered.length - 1);
-          buffer.style.width = Math.min(100, (end / dur) * 100) + '%';
+          // 同上：width 百分比每 tick 触发 layout，用 scaleX 只走合成
+          buffer.style.transform = 'scaleX(' + Math.min(1, end / dur) + ')';
         }
       } catch (e) { /* 忽略 */ }
     }
 
-    /* ---------- 事件绑定 ---------- */
+    /* ---------- 事件绑定 ----------
+       全部经 onVideo 登记：只用 addEventListener 而不留引用的话，
+       releaseVideo 里没有任何办法解绑，闭包会跟着 video 一直活着。 */
 
-    video.addEventListener('timeupdate', updateProgress);
-    video.addEventListener('progress', updateProgress);
-    video.addEventListener('loadedmetadata', function () {
+    function onLoadedMetadata() {
       updateProgress();
       durEl.textContent = fmtTime(video.duration);
-    });
-    video.addEventListener('play', setPlayIcon);
-    video.addEventListener('pause', setPlayIcon);
-    video.addEventListener('ended', setPlayIcon);
+    }
+    function onWait() { loading.style.display = 'block'; }
+    function onBuffered() { loading.style.display = 'none'; }
+    function onCanPlay() { loading.style.display = 'none'; }
 
-    video.addEventListener('waiting', function () { loading.style.display = 'block'; });
-    video.addEventListener('playing', function () { loading.style.display = 'none'; });
-    video.addEventListener('canplay', function () { loading.style.display = 'none'; });
+    onVideo(video, 'timeupdate', updateProgress);
+    onVideo(video, 'progress', updateProgress);
+    onVideo(video, 'loadedmetadata', onLoadedMetadata);
+    onVideo(video, 'play', setPlayIcon);
+    onVideo(video, 'pause', setPlayIcon);
+    onVideo(video, 'ended', setPlayIcon);
+
+    onVideo(video, 'waiting', onWait);
+    onVideo(video, 'playing', onBuffered);
+    onVideo(video, 'canplay', onCanPlay);
 
     function togglePlay() {
       if (video.paused) video.play().catch(function () {});
@@ -3247,43 +3359,60 @@ html {
     backBtn10.addEventListener('click', function (e) { e.stopPropagation(); seekBy(-10); });
     fwdBtn10.addEventListener('click', function (e) { e.stopPropagation(); seekBy(10); });
 
-    /* ---- 进度条拖动（鼠标 + 触摸统一用 Pointer 事件）---- */
+    /* ---- 进度条拖动（鼠标 + 触摸统一用 Pointer 事件）----
+       拖动中只动视觉，松手才 seek 一次。
+
+       原来每个 pointermove 都写 video.currentTime：每次 seek 都会中止
+       当前缓冲、重发 range 请求，60–120Hz 的 move 就是每秒几十次 seek，
+       手机上表现为卡顿甚至花屏。横向滑动快进早就是「松手才 seek」，
+       这里与之保持一致。 */
 
     var dragging = false;
+    var dragTime = 0;      // 拖动中的目标位置，松手才写进 video
+    var dragRect = null;   // 拖动开始时量一次，move 期间不再读布局
+
+    function trackRect() {
+      if (!dragRect) dragRect = track.getBoundingClientRect();
+      return dragRect;
+    }
 
     function posToTime(clientX) {
-      var rect = track.getBoundingClientRect();
+      var rect = trackRect();
       var ratio = (clientX - rect.left) / rect.width;
       ratio = Math.max(0, Math.min(1, ratio));
       return ratio * (video.duration || 0);
     }
 
-    function showBubble(clientX, time) {
-      var rect = track.getBoundingClientRect();
-      bubble.textContent = fmtTime(time);
+    /* 拖动中的预览：进度条 / 滑块 / 时间气泡 / 当前时间，全部只读缓存矩形，
+       写完这些 style 再去碰别的读，避免 layout thrashing。 */
+    function paintDrag(clientX) {
+      var rect = trackRect();
+      var t = posToTime(clientX);
+      var ratio = video.duration > 0 ? t / video.duration : 0;
+
+      played.style.transform = 'scaleX(' + ratio + ')';
+      thumb.style.setProperty('--x', (ratio * rect.width) + 'px');
+      curEl.textContent = fmtTime(t);
+      bubble.textContent = fmtTime(t);
       bubble.style.left = (clientX - rect.left) + 'px';
+      dragTime = t;
     }
 
     prog.addEventListener('pointerdown', function (e) {
       if (!isFinite(video.duration) || video.duration <= 0) return;
       dragging = true;
+      dragRect = track.getBoundingClientRect();   // 整个拖动只量这一次
+      dragTime = video.currentTime;
       prog.classList.add('dragging');
       try { prog.setPointerCapture(e.pointerId); } catch (err) { }
-      var t = posToTime(e.clientX);
-      showBubble(e.clientX, t);
-      video.currentTime = t;
-      updateProgress();
+      paintDrag(e.clientX);
       e.preventDefault();
     });
 
     prog.addEventListener('pointermove', function (e) {
+      if (!dragging) return;
       if (!isFinite(video.duration) || video.duration <= 0) return;
-      var t = posToTime(e.clientX);
-      if (dragging) {
-        showBubble(e.clientX, t);
-        video.currentTime = t;
-        updateProgress();
-      }
+      paintDrag(e.clientX);
     });
 
     function endDrag(e) {
@@ -3291,6 +3420,12 @@ html {
       dragging = false;
       prog.classList.remove('dragging');
       try { prog.releasePointerCapture(e.pointerId); } catch (err) { }
+      dragRect = null;   // 下次拖动重新量（旋转屏幕后位置才准）
+
+      // 松手（含 pointercancel）才真正 seek 一次
+      if (isFinite(dragTime)) video.currentTime = dragTime;
+      // 对齐显示与真实播放位置
+      updateProgress();
     }
     prog.addEventListener('pointerup', endDrag);
     prog.addEventListener('pointercancel', endDrag);
@@ -3310,7 +3445,7 @@ html {
       setTimeout(function () { node.classList.remove('show'); }, 550);
     }
 
-    video.addEventListener('click', function (e) {
+    onVideo(video, 'click', function onVideoClick(e) {
       // 刚完成一次横向滑动：浏览器仍会补发 click，
       // 不拦掉会导致滑动结束后控件莫名切换显隐
       if (Date.now() - swipe.lastEndAt < 350) return;
@@ -3361,12 +3496,8 @@ html {
     function snapshotUiVisible() {
       uiVisibleAtTap = !vc.classList.contains('hidden');
     }
-    video.addEventListener('pointerdown', function () {
-      snapshotUiVisible();
-    });
-    video.addEventListener('touchstart', function () {
-      snapshotUiVisible();
-    }, { passive: true });
+    onVideo(video, 'pointerdown', snapshotUiVisible);
+    onVideo(video, 'touchstart', snapshotUiVisible, { passive: true });
 
     /* ---- 横向滑动快进 / 快退 ----
        这是 B站 / 抖音 移动端的核心手势：按住画面左右滑，
@@ -3460,7 +3591,7 @@ html {
 
       // 预览进度条跟着走
       played.style.transform = 'scaleX(' + (t / video.duration) + ')';
-      thumb.style.left = (t / video.duration) * 100 + '%';
+      thumb.style.setProperty('--x', ((t / video.duration) * rect.width) + 'px');
       curEl.textContent = fmtTime(t);
     }
 
@@ -3488,17 +3619,17 @@ html {
 
     // 触摸与鼠标都支持；桌面端按住拖动也能用
     if (window.PointerEvent) {
-      video.addEventListener('pointerdown', swipeBegin);
-      video.addEventListener('pointermove', swipeMove, { passive: false });
-      video.addEventListener('pointerup', swipeEnd);
-      video.addEventListener('pointercancel', swipeEnd);
+      onVideo(video, 'pointerdown', swipeBegin);
+      onVideo(video, 'pointermove', swipeMove, { passive: false });
+      onVideo(video, 'pointerup', swipeEnd);
+      onVideo(video, 'pointercancel', swipeEnd);
     } else {
-      video.addEventListener('touchstart', swipeBegin, { passive: true });
-      video.addEventListener('touchmove', swipeMove, { passive: false });
-      video.addEventListener('touchend', swipeEnd);
-      video.addEventListener('mousedown', swipeBegin);
-      video.addEventListener('mousemove', swipeMove);
-      video.addEventListener('mouseup', swipeEnd);
+      onVideo(video, 'touchstart', swipeBegin, { passive: true });
+      onVideo(video, 'touchmove', swipeMove, { passive: false });
+      onVideo(video, 'touchend', swipeEnd);
+      onVideo(video, 'mousedown', swipeBegin);
+      onVideo(video, 'mousemove', swipeMove);
+      onVideo(video, 'mouseup', swipeEnd);
     }
 
     /* ---- 倍速 ---- */
@@ -3570,11 +3701,13 @@ html {
     // 任何控件交互都重置隐藏计时
     vc.addEventListener('pointerdown', showUi);
 
-    video.addEventListener('play', showUi);
-    video.addEventListener('pause', function () {
+    // 暂停时保持控件可见（暂停后要操作），同时清掉自动隐藏计时
+    function onPauseShowUi() {
       clearTimeout(hideTimer);
       showUi();
-    });
+    }
+    onVideo(video, 'play', showUi);
+    onVideo(video, 'pause', onPauseShowUi);
 
     // 初始化
     playerShowUi = showUi;   // 供全屏状态校正使用（退出全屏后要重新显示控件）
@@ -3605,16 +3738,19 @@ html {
       // metadata 只是省流量，代价是首帧多等一个 RTT、拖动前还要再缓冲一次。
       video.preload = 'auto';
       video.src = withToken(API + d.StreamUrl);
-      video.addEventListener('error', function () {
+      function onVideoError() {
         var box = el('div', 'player-error');
         box.innerHTML = '这个格式浏览器可能不支持。<br>如果是 .wmv / .avi 等格式，需要服务端转码。';
         videoWrap.appendChild(box);
-      });
-      // 开始播放时记一次观看（写 ViewCount / ViewDate，桌面端「最近播放」依赖它）
-      video.addEventListener('playing', function once() {
-        video.removeEventListener('playing', once);
+      }
+      onVideo(video, 'error', onVideoError);
+      // 开始播放时记一次观看（写 ViewCount / ViewDate，桌面端「最近播放」依赖它）。
+      // 只记一次：命中后自己摘掉，但仍留在登记表里由 releaseVideo 统一收尾。
+      function onFirstPlaying() {
+        video.removeEventListener('playing', onFirstPlaying);
         markWatched(d.DataID);
-      });
+      }
+      onVideo(video, 'playing', onFirstPlaying);
       videoWrap.appendChild(video);
       buildControls(video, d);
     }
@@ -3740,6 +3876,10 @@ html {
     // 已清空的 videoWrap 里塞回一个播放器，表现为「关了又自己打开」。
     playerToken++;
 
+    // 控件层的 showUi 闭包抓着 video、整棵控件树和各按钮，
+    // 不置空的话关页后仍然可达，等于整棵树都留着。
+    playerShowUi = null;
+
     // 主动点关闭时，要把 openPlayer 压入的历史记录回退掉，
     // 否则浏览器的返回栈里会残留一条，导致返回键要按两次。
     // 放进 setTimeout：有些浏览器「退出全屏」本身会消费一条历史记录，
@@ -3758,6 +3898,9 @@ html {
     setTimeout(function () {
       releaseVideo(video);
       videoWrap.innerHTML = '';
+      // 元信息容器里也有封面 / 演员头像 / 相似推荐封面，
+      // 只清 videoWrap 等于把这些解码位图继续留在内存里。
+      playerMeta.innerHTML = '';
       currentVideo = null;
     }, 0);
   }
@@ -4321,12 +4464,14 @@ html {
       video.load();
     } catch (e) { /* 个别浏览器不支持 */ }
 
-    // 移除事件监听，避免持有闭包引用
-    try {
-      video.onloadedmetadata = null;
-      video.ontimeupdate = null;
-      video.onerror = null;
-    } catch (e) { /* 忽略 */ }
+    // 逐个解绑真正注册过的监听。之前这里置空的
+    // onloadedmetadata / ontimeupdate / onerror 从未被赋值过
+    //（真实监听全部由 addEventListener 注册），等于一个都没解。
+    var bound = video._vcListeners || [];
+    for (var i = 0; i < bound.length; i++) {
+      try { video.removeEventListener(bound[i][0], bound[i][1], bound[i][2]); } catch (e) { /* 忽略 */ }
+    }
+    video._vcListeners = null;
   }
 
   backBtn.addEventListener('click', closePlayer);
