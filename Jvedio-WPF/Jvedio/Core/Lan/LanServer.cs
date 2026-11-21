@@ -190,19 +190,52 @@ namespace Jvedio.Core.Lan
 
         private async Task AcceptLoop(CancellationToken token)
         {
+            int consecutiveFailures = 0;
+
             while (!token.IsCancellationRequested) {
                 TcpClient client;
                 try {
                     client = await _Listener.AcceptTcpClientAsync().ConfigureAwait(false);
-                } catch {
-                    // 停止时 AcceptTcpClientAsync 会抛异常，属正常退出路径
-                    break;
+                    consecutiveFailures = 0;
+                } catch (Exception ex) {
+                    // 主动 Stop()：令牌已取消 / 监听器已关，属正常退出路径
+                    if (token.IsCancellationRequested || !IsRunning)
+                        break;
+
+                    // 以前这里无条件 break：瞬时 socket 错误（连接被 RST、句柄暂时耗尽）
+                    // 被当成「停止中」，于是端口还在监听、手机也连得上，但再没人 accept，
+                    // 表现为「卡死，要刷新页面」。现在退避后继续，只在连续失败过多时放弃。
+                    consecutiveFailures++;
+                    App.Logger?.Warn($"LAN accept 失败（连续第 {consecutiveFailures} 次）：{ex.Message}");
+
+                    if (consecutiveFailures >= MaxAcceptFailures) {
+                        // 放弃前把监听器关掉：否则 IsRunning=false 但端口仍被绑着，
+                        // 下一次 Start() 会因端口占用直接失败。
+                        try { _Listener?.Stop(); } catch { }
+                        IsRunning = false;
+                        LastError = "accept loop gave up: " + ex.Message;
+                        App.Logger?.Error(
+                            $"LAN accept 连续失败 {consecutiveFailures} 次，服务已停止接受连接：{ex.Message}");
+                        break;
+                    }
+
+                    try {
+                        // 200ms 起步、最长 1000ms，避免异常时打满 CPU 反复重试
+                        int delay = Math.Min(1000, 200 * consecutiveFailures);
+                        await Task.Delay(delay, token).ConfigureAwait(false);
+                    } catch {
+                        break;      // 退避期间被 Stop()：正常退出
+                    }
+                    continue;
                 }
 
                 // 每个连接独立处理，避免大文件传输阻塞其他请求
                 _ = Task.Run(() => HandleClient(client));
             }
         }
+
+        /// <summary>accept 连续失败多少次后放弃（避免死循环，同时容忍瞬时错误）。</summary>
+        private const int MaxAcceptFailures = 10;
 
         private void HandleClient(TcpClient client)
         {
@@ -223,7 +256,13 @@ namespace Jvedio.Core.Lan
                         request.RemoteEndPoint = null;
                     }
 
-                    var response = new HttpResponse(stream);
+                    var response = new HttpResponse(stream) {
+                        // HEAD 只写头：路由放行了 HEAD，但处理器不按方法分支，
+                        // 以前 curl -I /stream/4546 会把整部片写进 socket。
+                        HeadOnly = IsHeadMethod(request.Method)
+                    };
+                    // CORS 头只在同源时下发（跨域读取一律不给）
+                    response.SetRequestOrigin(request);
                     Route(request, response);
                 }
             } catch (Exception ex) {
@@ -257,6 +296,61 @@ namespace Jvedio.Core.Lan
             return false;
         }
 
+        private static bool IsHeadMethod(string method)
+        {
+            return string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// 投屏里会改变播放状态的动作，按写路径处理。
+        /// <para>
+        /// <c>/api/cast/devices</c>（搜设备）与 <c>/api/cast/status</c>（读进度）是只读查询，
+        /// 前端用 GET 调用，不能并进写路径，否则会被 405 拦住。
+        /// </para>
+        /// </summary>
+        private static bool IsCastWritePath(string path)
+        {
+            if (!path.StartsWith("/api/cast/"))
+                return false;
+
+            string action = path.Substring("/api/cast/".Length);
+            return action.StartsWith("play/") || action == "pause" || action == "resume"
+                || action == "stop" || action == "seek";
+        }
+
+        /// <summary>
+        /// 写接口的来源校验（CSRF 防护）。
+        /// <para>
+        /// 只要求 POST 挡不住跨站：任意网页一个 <c>&lt;form method=post&gt;</c> 就能改评分、
+        /// 刷播放量、让投影仪停播。这里比对 <c>Origin</c>（没有就看 <c>Referer</c>）里的
+        /// host:port 与请求的 <c>Host</c> 头，不一致就拒绝；<c>Origin: null</c>
+        /// （file:// 页面、沙箱 iframe）同样拒绝。
+        /// </para>
+        /// <para>
+        /// 前端不用改：浏览器对同源 POST 一定带 <c>Origin</c>（旧浏览器至少带 <c>Referer</c>）。
+        /// </para>
+        /// <para>
+        /// 限定：<c>Host</c> 是客户端自己发的，**不是安全边界**，伪造请求可以轻易把两个头写一致；
+        /// 这里防的是「浏览器替用户自动发出的跨站请求」，不是防伪造，身份校验仍靠令牌。
+        /// 两个头都没有时放行（curl / 播放器 / 投屏客户端不会带来源头）。
+        /// </para>
+        /// </summary>
+        private static bool IsSameOriginWrite(HttpRequest request)
+        {
+            string host;
+            request.Headers.TryGetValue("Host", out host);
+
+            string origin;
+            if (request.Headers.TryGetValue("Origin", out origin) && !string.IsNullOrEmpty(origin))
+                return HttpOrigin.IsSameOrigin(origin, host);
+
+            string referer;
+            if (request.Headers.TryGetValue("Referer", out referer) && !string.IsNullOrEmpty(referer))
+                return HttpOrigin.IsSameOrigin(referer, host);
+
+            return true;
+        }
+
         private void Route(HttpRequest request, HttpResponse response)
         {
             string path = (request.Path ?? "/").TrimEnd('/');
@@ -270,11 +364,28 @@ namespace Jvedio.Core.Lan
                 return;
             }
 
-            // 写操作只接受 POST，避免被浏览器预取或爬虫误触发
-            bool isWritePath = path.StartsWith("/api/rate/") || path.StartsWith("/api/watched/");
-            if (isWritePath && !string.Equals(request.Method, "POST", StringComparison.OrdinalIgnoreCase)) {
-                WriteError(response, 405, "this endpoint requires POST");
-                return;
+            // 写操作只接受 POST，避免被浏览器预取或爬虫误触发。
+            // 投屏控制同样是写操作：/api/cast/stop 之类以前 GET 就能触发（拿图片标签就能停播），
+            // 之前漏在写路径外，一并纳入。
+            bool isWritePath = path.StartsWith("/api/rate/")
+                || path.StartsWith("/api/watched/")
+                || IsCastWritePath(path);
+            if (isWritePath) {
+                if (!string.Equals(request.Method, "POST", StringComparison.OrdinalIgnoreCase)) {
+                    WriteError(response, 405, "this endpoint requires POST");
+                    return;
+                }
+
+                // POST 还不够：跨站表单也能发 POST，必须校验来源（只改服务端，前端同源 fetch 自带 Origin）
+                if (!IsSameOriginWrite(request)) {
+                    string logHost, logOrigin, logReferer;
+                    request.Headers.TryGetValue("Host", out logHost);
+                    request.Headers.TryGetValue("Origin", out logOrigin);
+                    request.Headers.TryGetValue("Referer", out logReferer);
+                    App.Logger?.Warn($"拒绝跨站写请求：{path} Host={logHost} Origin={logOrigin} Referer={logReferer}");
+                    WriteError(response, 403, "cross-site write rejected");
+                    return;
+                }
             }
 
             if (path == "/" || path == "/index.html") {
@@ -1901,6 +2012,20 @@ namespace Jvedio.Core.Lan
             if (pageSize < 1) pageSize = 20;
             if (pageSize > 200) pageSize = 200;
 
+            // page 上限：page*pageSize 只用于算 offset，再大也没有对应的行。
+            // 以前 page=143165577&pageSize=30 会让 (page-1)*pageSize 在 int32 里溢出成负数，
+            // SQLite 把负 OFFSET 当 0 → 返回第 1 页内容却报 "Page":143165577。
+            if (page > MaxPageIndex) {
+                WriteJson(response, new PagedResult<VideoSummaryDto> {
+                    Page = page,
+                    PageSize = pageSize,
+                    TotalCount = 0,
+                    TotalPages = 0,
+                    Items = new List<VideoSummaryDto>()
+                });
+                return;
+            }
+
             long dbId = ParseLong(GetQuery(request, "dbId"), 0);
             string keyword = GetQuery(request, "keyword");
             string sort = GetQuery(request, "sort");
@@ -2061,26 +2186,10 @@ namespace Jvedio.Core.Lan
                         " -i \"" + video.Path + "\"" +
                         " -frames:v 1 -q:v 4 -vf scale=480:-2 -y \"" + cached + "\"";
 
-                    var psi = new ProcessStartInfo {
-                        FileName = ffmpeg,
-                        Arguments = args,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardError = true,
-                        RedirectStandardOutput = true,
-                    };
-
-                    using (var proc = Process.Start(psi)) {
-                        if (proc == null)
-                            return null;
-                        // 必须读走输出，否则管道写满会导致 ffmpeg 卡死
-                        proc.StandardError.ReadToEnd();
-                        proc.StandardOutput.ReadToEnd();
-                        if (!proc.WaitForExit(15000)) {
-                            try { proc.Kill(); } catch { }
-                            return null;
-                        }
-                    }
+                    // 抽帧超时 15s；并行读流 + 真超时（见 RunProcessWithTimeout）
+                    string ffStdout, ffStderr;
+                    if (!RunProcessWithTimeout(ffmpeg, args, 15000, out ffStdout, out ffStderr))
+                        return null;
 
                     if (File.Exists(cached) && new FileInfo(cached).Length > 0) {
                         App.Logger?.Info($"已为 DataID={dataId} 抽帧生成封面（{seek:0.0}s）");
@@ -2225,26 +2334,10 @@ namespace Jvedio.Core.Lan
                         " -i \"" + video.Path + "\"" +
                         " -frames:v 1 -q:v 4 -vf scale=640:-2 -y \"" + cached + "\"";
 
-                    var psi = new ProcessStartInfo {
-                        FileName = ffmpeg,
-                        Arguments = args,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardError = true,
-                        RedirectStandardOutput = true,
-                    };
-
-                    using (var proc = Process.Start(psi)) {
-                        if (proc == null)
-                            return null;
-                        // 必须读走输出，否则管道写满会让 ffmpeg 卡死
-                        proc.StandardError.ReadToEnd();
-                        proc.StandardOutput.ReadToEnd();
-                        if (!proc.WaitForExit(20000)) {
-                            try { proc.Kill(); } catch { }
-                            return null;
-                        }
-                    }
+                    // 多图抽帧超时 20s；并行读流 + 真超时（见 RunProcessWithTimeout）
+                    string ffStdout, ffStderr;
+                    if (!RunProcessWithTimeout(ffmpeg, args, 20000, out ffStdout, out ffStderr))
+                        return null;
 
                     if (File.Exists(cached) && new FileInfo(cached).Length > 0)
                         return cached;
@@ -2321,41 +2414,27 @@ namespace Jvedio.Core.Lan
                     ? "-v error -show_entries format=duration -of default=nw=1:nk=1 \"" + videoPath + "\""
                     : "-i \"" + videoPath + "\"";
 
-                var psi = new ProcessStartInfo {
-                    FileName = exe,
-                    Arguments = args,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardError = true,
-                    RedirectStandardOutput = true,
-                };
+                // 读时长超时 10s；并行读流 + 真超时（见 RunProcessWithTimeout）
+                string stdout;
+                string stderr;
+                if (!RunProcessWithTimeout(exe, args, 10000, out stdout, out stderr))
+                    return 0;
 
-                using (var proc = Process.Start(psi)) {
-                    if (proc == null)
-                        return 0;
-                    string stdout = proc.StandardOutput.ReadToEnd();
-                    string stderr = proc.StandardError.ReadToEnd();
-                    if (!proc.WaitForExit(10000)) {
-                        try { proc.Kill(); } catch { }
-                        return 0;
-                    }
+                // ffprobe 直接给数字
+                double d;
+                if (double.TryParse(stdout.Trim(), System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out d) && d > 0)
+                    return d;
 
-                    // ffprobe 直接给数字
-                    double d;
-                    if (double.TryParse(stdout.Trim(), System.Globalization.NumberStyles.Float,
-                            System.Globalization.CultureInfo.InvariantCulture, out d) && d > 0)
-                        return d;
-
-                    // ffmpeg -i 走 stderr，形如 "Duration: 00:12:34.56"
-                    var m = System.Text.RegularExpressions.Regex.Match(stderr, @"Duration:\s*(\d+):(\d+):(\d+)\.(\d+)");
-                    if (m.Success) {
-                        int hh = int.Parse(m.Groups[1].Value);
-                        int mm = int.Parse(m.Groups[2].Value);
-                        int ss = int.Parse(m.Groups[3].Value);
-                        double frac = double.Parse("0." + m.Groups[4].Value,
-                            System.Globalization.CultureInfo.InvariantCulture);
-                        return hh * 3600 + mm * 60 + ss + frac;
-                    }
+                // ffmpeg -i 走 stderr，形如 "Duration: 00:12:34.56"
+                var m = System.Text.RegularExpressions.Regex.Match(stderr, @"Duration:\s*(\d+):(\d+):(\d+)\.(\d+)");
+                if (m.Success) {
+                    int hh = int.Parse(m.Groups[1].Value);
+                    int mm = int.Parse(m.Groups[2].Value);
+                    int ss = int.Parse(m.Groups[3].Value);
+                    double frac = double.Parse("0." + m.Groups[4].Value,
+                        System.Globalization.CultureInfo.InvariantCulture);
+                    return hh * 3600 + mm * 60 + ss + frac;
                 }
             } catch {
                 // 读不到时长按未知处理
@@ -2389,6 +2468,59 @@ namespace Jvedio.Core.Lan
                 }
             }
             return null;
+        }
+
+        /// <summary>
+        /// 跑一个 ffmpeg/ffprobe 子进程，带超时，并安全地取回两条输出流。
+        /// <para>
+        /// 为什么必须统一成一个方法：以前三处都是 <c>ReadToEnd()</c> 写在
+        /// <c>WaitForExit(timeout)</c> 之前，等于「等子进程自己退出」，后面的超时判断
+        /// 永远不成立（超时是死代码）；而 stdout/stderr 都 Redirect 却串行读，
+        /// 两条管道还会互相等（经典死锁窗口）。后果是损坏片源会永久占住一个请求线程，
+        /// 而服务端每连接一个 <c>Task.Run</c>、没有并发上限，几个就能把整个服务拖垮。
+        /// </para>
+        /// <para>
+        /// 现在两条流各起一个线程并行读走，只在 <paramref name="timeoutMs"/> 内等退出；
+        /// 超时直接 Kill 并记日志，调用方按「失败」处理。
+        /// </para>
+        /// </summary>
+        /// <returns>进程在超时前正常退出返回 true；超时/启动失败返回 false</returns>
+        private static bool RunProcessWithTimeout(string exe, string args, int timeoutMs,
+            out string stdout, out string stderr)
+        {
+            stdout = string.Empty;
+            stderr = string.Empty;
+
+            var psi = new ProcessStartInfo {
+                FileName = exe,
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+            };
+
+            using (var proc = Process.Start(psi)) {
+                if (proc == null)
+                    return false;
+
+                // 并行读：只 Redirect 不读会写满管道把子进程憋死，串行读又可能互相等
+                Task<string> outTask = Task.Run(() => proc.StandardOutput.ReadToEnd());
+                Task<string> errTask = Task.Run(() => proc.StandardError.ReadToEnd());
+
+                if (!proc.WaitForExit(timeoutMs)) {
+                    try { proc.Kill(); } catch { }
+                    App.Logger?.Warn($"子进程超时 {timeoutMs}ms，已终止：{exe} {args}");
+                    // 不返回半截输出：进程被杀时读到的内容可能不完整，调用方拿去解析会误判
+                    try { Task.WaitAll(new[] { outTask, errTask }, 2000); } catch { }
+                    return false;
+                }
+
+                // 进程已退出、管道写完并关闭，这里拿到的就是完整输出
+                try { stdout = outTask.Result; } catch { }
+                try { stderr = errTask.Result; } catch { }
+                return true;
+            }
         }
 
         #endregion
@@ -2561,7 +2693,16 @@ namespace Jvedio.Core.Lan
                 where.Add($"metadata.DBId={dbId}");
 
             if (!string.IsNullOrWhiteSpace(keyword)) {
-                string kw = keyword.Replace("'", "''");
+                // 复用相似推荐同一个 EscapeLikeValue，保证两处口径一致：
+                // 它转义单引号，并把 % / _ 直接**剥掉**（而不是转义成 \%）。
+                // 取舍：搜不到文件名里真的含 % 或 _ 的记录，但避免了
+                // 「keyword=% 等价于不过滤」——通配符被当搜索词时应该没结果，而不是命中全部。
+                string kw = EscapeLikeValue(keyword);
+                if (kw.Length == 0) {
+                    // 关键词只剩通配符：没有可搜的字面量，直接空结果（也不去扫全表）
+                    total = 0;
+                    return new List<Video>();
+                }
                 // 必须连 Path 一起搜：
                 // 短片没有识别码、Title 也是空的（实测 872 条全是这种情况），
                 // 文件名是唯一能标识它的信息。只搜 Title/VID 的话，
@@ -2616,7 +2757,8 @@ namespace Jvedio.Core.Lan
             }
 
             string orderSql = BuildOrder(sort);
-            int offset = (page - 1) * pageSize;
+            // 用 long 算 offset：int32 会在 page 很大时溢出成负数（SQLite 把负 OFFSET 当 0）
+            long offset = (long)(page - 1) * pageSize;
 
             string sql =
                 "select " + string.Join(",", VideoMapper.SelectFields) +
@@ -2846,7 +2988,8 @@ namespace Jvedio.Core.Lan
                 Publisher = v.Publisher,
                 Series = v.Series,
                 Country = v.Country,
-                FilePath = v.Path,
+                // 不再下发本机绝对路径：FilePath 属于桌面调试字段，
+                // 前端全文 grep 零引用（0 命中），泄露的只是本机目录结构。
                 StreamUrl = $"/stream/{v.DataID}"
             };
 
@@ -2937,6 +3080,12 @@ namespace Jvedio.Core.Lan
 
         /// <summary>详情页最多展示多少张截图（太多会让页面很长）</summary>
         private const int MaxPreviewCount = 12;
+
+        /// <summary>
+        /// 分页上限：超过直接返回空页（见 HandleVideoListCore）。
+        /// 取值只要让 (page-1)*pageSize 留在 long 内且不触发无意义的大 OFFSET 即可。
+        /// </summary>
+        private const int MaxPageIndex = 1000000;
 
         private static bool IsImageFile(string path)
         {

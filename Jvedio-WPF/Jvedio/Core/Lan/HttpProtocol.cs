@@ -163,16 +163,63 @@ namespace Jvedio.Core.Lan
     {
         private readonly Stream _Stream;
 
+        /// <summary>
+        /// 本响应是否只写头（HEAD 请求）。由服务端在解析请求后按方法设置。
+        /// <para>
+        /// 路由放行 HEAD，但处理器并不按方法分支，以前 <c>curl -I /stream/4546</c>
+        /// 会把整部片写进 socket。统一在这个出口处拦截，比在每个 handler 里各判一次可靠：
+        /// 新增接口（包括 JSON）自动继承正确行为，不需要记得补 HEAD 判断。
+        /// </para>
+        /// <para>
+        /// 只跳过 body，<c>Content-Length</c> 仍按「GET 会返回多少字节」填，
+        /// 这是 HEAD 的语义要求。
+        /// </para>
+        /// </summary>
+        public bool HeadOnly { get; set; }
+
+        /// <summary>
+        /// 同源时要下发的 <c>Access-Control-Allow-Origin</c> 值；null / 空表示不下发。
+        /// </summary>
+        private string _AllowOrigin;
+
         public HttpResponse(Stream stream)
         {
             _Stream = stream;
+        }
+
+        /// <summary>
+        /// 记录请求来源，决定本响应要不要下 <c>Access-Control-Allow-Origin</c>。
+        /// <para>
+        /// 以前无条件写 <c>*</c>，等于允许任意网站在跨域上下文里读接口数据。
+        /// 现在只在来源与 <c>Host</c> 同源时回显该来源，其它情况一个 CORS 头都不发。
+        /// </para>
+        /// <para>
+        /// 为什么收窄不影响投屏：投屏 / DLNA 设备（电视、投影仪）是非浏览器客户端，
+        /// 它们直接发 HTTP、既不读也不校验 CORS 头，所以这里的取舍对投屏无副作用。
+        /// 这不是 bug，别为了「让某个跨域页面能用」又改回 <c>*</c>。
+        /// </para>
+        /// </summary>
+        public void SetRequestOrigin(HttpRequest request)
+        {
+            if (request == null)
+                return;
+
+            string origin;
+            if (!request.Headers.TryGetValue("Origin", out origin) || string.IsNullOrEmpty(origin))
+                return;     // 同源请求本来就不带 Origin，也就不需要这个头
+
+            string host;
+            request.Headers.TryGetValue("Host", out host);
+            if (HttpOrigin.IsSameOrigin(origin, host))
+                _AllowOrigin = origin.Trim();
         }
 
         public void WriteText(int status, string contentType, string body)
         {
             byte[] buffer = Encoding.UTF8.GetBytes(body ?? string.Empty);
             WriteHeader(status, contentType, buffer.Length);
-            _Stream.Write(buffer, 0, buffer.Length);
+            if (!HeadOnly && buffer.Length > 0)
+                _Stream.Write(buffer, 0, buffer.Length);
             _Stream.Flush();
         }
 
@@ -196,7 +243,7 @@ namespace Jvedio.Core.Lan
                 body = new byte[0];
 
             WriteHeader(status, contentType, body.Length, cacheControl);
-            if (body.Length > 0)
+            if (!HeadOnly && body.Length > 0)
                 _Stream.Write(body, 0, body.Length);
             _Stream.Flush();
         }
@@ -247,7 +294,9 @@ namespace Jvedio.Core.Lan
             sb.Append("HTTP/1.1 ").Append(status).Append(' ').Append(GetStatusText(status)).Append("\r\n");
             sb.Append("Content-Type: ").Append(contentType).Append("\r\n");
             sb.Append("Content-Length: ").Append(contentLength).Append("\r\n");
-            sb.Append("Access-Control-Allow-Origin: *\r\n");
+            // 仅同源下发（见 SetRequestOrigin）；不跨域读取就不需要这个头
+            if (!string.IsNullOrEmpty(_AllowOrigin))
+                sb.Append("Access-Control-Allow-Origin: ").Append(_AllowOrigin).Append("\r\n");
             sb.Append("Cache-Control: ").Append(
                 string.IsNullOrEmpty(cacheControl) ? "no-store, must-revalidate" : cacheControl).Append("\r\n");
             sb.Append("Connection: close\r\n");
@@ -259,6 +308,14 @@ namespace Jvedio.Core.Lan
 
         /// <summary>
         /// 写出带 Range 支持的文件响应。
+        /// <para>
+        /// Range 头解析失败（<c>bytes=abc-def</c> 这类）时**忽略整条 Range、按 200 返回整片**：
+        /// 猜一个区间比不支持更糟。语法合法但区间不存在（越界、<c>bytes=-0</c>）才回 416。
+        /// </para>
+        /// <para>
+        /// <c>bytes=-N</c> 是后缀范围，取文件**最后 N 字节**——播放器探测 MP4 尾部
+        /// <c>moov</c> 索引就用它，解析错会让时长识别和拖动出问题（用户反馈过「播放不流畅」）。
+        /// </para>
         /// </summary>
         public void WriteFileRange(string filePath, string rangeHeader, string contentType)
         {
@@ -268,40 +325,22 @@ namespace Jvedio.Core.Lan
             long end = fileLength - 1;
             int status = 200;
 
-            if (!string.IsNullOrEmpty(rangeHeader) && rangeHeader.StartsWith("bytes=")) {
-                string spec = rangeHeader.Substring("bytes=".Length).Split(',')[0].Trim();
-                string[] bounds = spec.Split('-');
-
-                if (bounds.Length == 2) {
-                    if (!string.IsNullOrEmpty(bounds[0])) {
-                        long.TryParse(bounds[0], out start);
-                    }
-                    if (!string.IsNullOrEmpty(bounds[1])) {
-                        long.TryParse(bounds[1], out end);
-                    } else {
-                        end = fileLength - 1;
-                    }
-                }
-
-                if (start < 0) start = 0;
-                if (end >= fileLength) end = fileLength - 1;
-
-                if (start > end || start >= fileLength) {
-                    var sb416 = new StringBuilder();
-                    sb416.Append("HTTP/1.1 416 Range Not Satisfiable\r\n");
-                    sb416.Append("Content-Range: bytes */").Append(fileLength).Append("\r\n");
-                    sb416.Append("Content-Length: 0\r\n");
-                    sb416.Append("Connection: close\r\n\r\n");
-                    byte[] b416 = Encoding.ASCII.GetBytes(sb416.ToString());
-                    _Stream.Write(b416, 0, b416.Length);
-                    _Stream.Flush();
+            long rangeStart;
+            long rangeEnd;
+            bool unsatisfiable;
+            if (TryParseRange(rangeHeader, fileLength, out rangeStart, out rangeEnd, out unsatisfiable)) {
+                if (unsatisfiable) {
+                    WriteRangeNotSatisfiable(fileLength);
                     return;
                 }
-
+                start = rangeStart;
+                end = rangeEnd;
                 status = 206;
             }
 
             long length = end - start + 1;
+            if (length < 0)
+                length = 0;
 
             var sb = new StringBuilder();
             sb.Append("HTTP/1.1 ").Append(status).Append(' ').Append(GetStatusText(status)).Append("\r\n");
@@ -312,12 +351,20 @@ namespace Jvedio.Core.Lan
                 sb.Append("Content-Range: bytes ").Append(start).Append('-').Append(end)
                   .Append('/').Append(fileLength).Append("\r\n");
             }
-            sb.Append("Access-Control-Allow-Origin: *\r\n");
+            // 仅同源下发（见 SetRequestOrigin）；投屏设备不看这个头，收窄不影响投屏
+            if (!string.IsNullOrEmpty(_AllowOrigin))
+                sb.Append("Access-Control-Allow-Origin: ").Append(_AllowOrigin).Append("\r\n");
             sb.Append("Connection: close\r\n");
             sb.Append("\r\n");
 
             byte[] head = Encoding.ASCII.GetBytes(sb.ToString());
             _Stream.Write(head, 0, head.Length);
+
+            // HEAD：头已经写完（含正确的 Content-Length），body 一个字节都不发
+            if (HeadOnly) {
+                _Stream.Flush();
+                return;
+            }
 
             using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
                 fs.Seek(start, SeekOrigin.Begin);
@@ -336,18 +383,173 @@ namespace Jvedio.Core.Lan
             _Stream.Flush();
         }
 
+        private void WriteRangeNotSatisfiable(long fileLength)
+        {
+            var sb416 = new StringBuilder();
+            sb416.Append("HTTP/1.1 416 Range Not Satisfiable\r\n");
+            sb416.Append("Content-Range: bytes */").Append(fileLength).Append("\r\n");
+            sb416.Append("Content-Length: 0\r\n");
+            sb416.Append("Connection: close\r\n\r\n");
+            byte[] b416 = Encoding.ASCII.GetBytes(sb416.ToString());
+            _Stream.Write(b416, 0, b416.Length);
+            _Stream.Flush();
+        }
+
+        /// <summary>
+        /// 解析单段 Range 头。
+        /// <para>
+        /// 返回值语义：
+        /// <list type="bullet">
+        /// <item>false —— 没有 Range 或语法非法（含 <c>long.TryParse</c> 失败）。
+        /// 调用方应忽略 Range、按 200 返回整片；以前 TryParse 失败会把出参留成 0 当合法，
+        /// 于是 <c>bytes=abc-def</c> 变成 206 + 1 字节。</item>
+        /// <item>true 且 <paramref name="unsatisfiable"/> —— 语法合法但区间不存在（416）。</item>
+        /// <item>true 且 !unsatisfiable —— 得到闭区间 [start, end]。</item>
+        /// </list>
+        /// </para>
+        /// </summary>
+        private static bool TryParseRange(string rangeHeader, long fileLength,
+            out long start, out long end, out bool unsatisfiable)
+        {
+            start = 0;
+            end = fileLength - 1;
+            unsatisfiable = false;
+
+            // 头名大小写不敏感（RFC 7230）：以前只认小写 bytes=，Bytes=0-1 被整条忽略
+            const string prefix = "bytes=";
+            if (string.IsNullOrEmpty(rangeHeader))
+                return false;
+
+            string header = rangeHeader.Trim();
+            if (!header.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            string spec = header.Substring(prefix.Length).Split(',')[0].Trim();
+            string[] bounds = spec.Split('-');
+            if (bounds.Length != 2)
+                return false;          // "bytes=1-2-3" / "bytes=abc-" 之类
+
+            string rawStart = bounds[0].Trim();
+            string rawEnd = bounds[1].Trim();
+
+            if (rawStart.Length == 0) {
+                // 后缀范围 bytes=-N：最后 N 字节
+                if (rawEnd.Length == 0)
+                    return false;      // "bytes=-" 没有长度，非法
+
+                long suffix;
+                if (!long.TryParse(rawEnd, out suffix))
+                    return false;      // "bytes=-abc" 非法 → 忽略 Range，走 200
+
+                if (suffix <= 0 || fileLength <= 0) {
+                    unsatisfiable = true;   // "bytes=-0" / 空文件：没有可返回的字节
+                    return true;
+                }
+                if (suffix > fileLength)
+                    suffix = fileLength;    // N 超过文件长度：钳到整片
+                start = fileLength - suffix;
+                end = fileLength - 1;
+                return true;
+            }
+
+            long first;
+            if (!long.TryParse(rawStart, out first))
+                return false;          // "bytes=abc-def" 非法 → 忽略 Range，走 200
+
+            long last;
+            if (rawEnd.Length == 0) {
+                last = fileLength - 1;
+            } else if (!long.TryParse(rawEnd, out last)) {
+                return false;
+            }
+
+            if (first < 0 || last < first || first >= fileLength) {
+                unsatisfiable = true;  // 区间反了 / 越界
+                return true;
+            }
+
+            start = first;
+            end = last >= fileLength ? fileLength - 1 : last;
+            return true;
+        }
+
         private static string GetStatusText(int status)
         {
             switch (status) {
                 case 200: return "OK";
                 case 206: return "Partial Content";
                 case 400: return "Bad Request";
+                case 401: return "Unauthorized";
+                case 403: return "Forbidden";
                 case 404: return "Not Found";
                 case 405: return "Method Not Allowed";
+                case 413: return "Payload Too Large";
                 case 416: return "Range Not Satisfiable";
                 case 500: return "Internal Server Error";
-                default: return "OK";
+                case 502: return "Bad Gateway";
+                // 未知状态码不能再说成 OK：以前 401/403/502 会发成 "HTTP/1.1 401 OK"
+                default: return "Unknown";
             }
+        }
+    }
+
+    /// <summary>
+    /// Origin / Referer 与 Host 的同源判定。
+    /// <para>
+    /// 两处共用这一份实现，避免口径分叉：
+    /// <list type="number">
+    /// <item>写接口的来源校验（CSRF）：<c>Origin</c>（退化到 <c>Referer</c>）对 <c>Host</c></item>
+    /// <item>CORS 头只在同源时下发（见 <see cref="HttpResponse.SetRequestOrigin"/>）</item>
+    /// </list>
+    /// </para>
+    /// <para>
+    /// 限定：<c>Host</c> 由客户端提供，**不是安全边界**，挡不住 curl 伪造（把两个头写成一样即可）。
+    /// 这里解决的是「浏览器替用户自动发出的跨站请求」，真正的身份校验仍靠令牌。
+    /// </para>
+    /// </summary>
+    public static class HttpOrigin
+    {
+        /// <summary>
+        /// 从 URL / Origin / Host 里取 <c>host[:port]</c>（转小写）。
+        /// <para>
+        /// 接受 <c>http://192.168.1.5:5200</c>、<c>192.168.1.5:5200</c>、<c>http://a/b?c</c>；
+        /// <c>null</c>（file:// 页面、沙箱 iframe 的 Origin）这类非法值返回空串。
+        /// </para>
+        /// </summary>
+        public static string GetAuthority(string urlOrAuthority)
+        {
+            if (string.IsNullOrWhiteSpace(urlOrAuthority))
+                return string.Empty;
+
+            string s = urlOrAuthority.Trim();
+
+            int scheme = s.IndexOf("://", StringComparison.Ordinal);
+            if (scheme >= 0)
+                s = s.Substring(scheme + 3);
+
+            // 去掉路径 / 查询 / 片段，只留 authority
+            int cut = s.IndexOfAny(new[] { '/', '?', '#' });
+            if (cut >= 0)
+                s = s.Substring(0, cut);
+
+            // 去掉 user:pass@
+            int at = s.LastIndexOf('@');
+            if (at >= 0)
+                s = s.Substring(at + 1);
+
+            return s.Trim().ToLowerInvariant();
+        }
+
+        /// <summary>
+        /// 来源与请求的 <c>Host</c> 是否同源。任一为空或为 <c>null</c> 时返回 false。
+        /// </summary>
+        public static bool IsSameOrigin(string originOrUrl, string host)
+        {
+            string a = GetAuthority(originOrUrl);
+            string b = GetAuthority(host);
+            if (a.Length == 0 || b.Length == 0)
+                return false;
+            return string.Equals(a, b, StringComparison.Ordinal);
         }
     }
 }
