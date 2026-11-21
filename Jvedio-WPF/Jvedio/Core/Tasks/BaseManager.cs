@@ -129,7 +129,11 @@ namespace Jvedio.Core.Tasks
                 CurrentTasks.Clear();
             } else {
                 for (int i = CurrentTasks.Count - 1; i >= 0; i--) {
-                    if (CurrentTasks[i].Status == status) {
+                    // 失败（Faulted）与取消同为"没成功"的结束态，随"清除已取消"一起清掉，
+                    // 否则失败的任务只能靠"全部清除"才能从列表消失
+                    bool match = CurrentTasks[i].Status == status
+                        || (status == TaskStatus.Canceled && CurrentTasks[i].Status == TaskStatus.Faulted);
+                    if (match) {
                         CurrentTasks.RemoveAt(i);
                     }
                 }

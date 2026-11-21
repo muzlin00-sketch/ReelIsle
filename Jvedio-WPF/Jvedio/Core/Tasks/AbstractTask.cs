@@ -34,6 +34,7 @@ namespace Jvedio.Core.Tasks
                 { System.Threading.Tasks.TaskStatus.WaitingToRun, "Waiting..." },
                 { System.Threading.Tasks.TaskStatus.Running, "Running..." },
                 { System.Threading.Tasks.TaskStatus.Canceled, "Cancel" },
+                { System.Threading.Tasks.TaskStatus.Faulted, "Failed" },
                 { System.Threading.Tasks.TaskStatus.RanToCompletion, "Done" },
             };
 
@@ -70,19 +71,34 @@ namespace Jvedio.Core.Tasks
         /// <summary>
         /// 任务状态。用的是 BCL 的 <see cref="System.Threading.Tasks.TaskStatus"/>（不是自定义枚举）。
         /// <para>
-        /// <b>赋值会覆盖 <see cref="StatusText"/></b>：命中字典就用字典文案，否则置空。
-        /// 所以"先设 StatusText = 错误信息，再调 FinalizeWithCancel()"会把错误信息冲掉，
-        /// 这是原实现行为，调用方依赖它的一致性，不要"顺手修好"。
+        /// 赋值会用字典文案覆盖 <see cref="StatusText"/>：命中字典就用字典文案，否则置空。
+        /// <b>例外是 <see cref="System.Threading.Tasks.TaskStatus.Faulted"/></b>：失败时必须保留原因摘要
+        /// （优先 <see cref="FailureReason"/>，其次沿用已有 StatusText），不能被冲成空串——
+        /// 否则界面只看到"失败"两个字，看不到为什么失败。
         /// </para>
         /// </summary>
         public System.Threading.Tasks.TaskStatus Status {
             get { return _Status; }
             set {
                 _Status = value;
-                StatusText = STATUS_TO_TEXT_DICT.ContainsKey(value) ? STATUS_TO_TEXT_DICT[value] : string.Empty;
+                if (value == System.Threading.Tasks.TaskStatus.Faulted) {
+                    string reason = !string.IsNullOrEmpty(FailureReason)
+                        ? FailureReason
+                        : (!string.IsNullOrEmpty(_StatusText)
+                            ? _StatusText
+                            : (STATUS_TO_TEXT_DICT.ContainsKey(value) ? STATUS_TO_TEXT_DICT[value] : string.Empty));
+                    StatusText = reason;
+                } else {
+                    StatusText = STATUS_TO_TEXT_DICT.ContainsKey(value) ? STATUS_TO_TEXT_DICT[value] : string.Empty;
+                }
                 RaisePropertyChanged();
             }
         }
+
+        /// <summary>
+        /// 失败原因摘要：由 <see cref="FinalizeWithFault"/> 写入，状态置为 Faulted 时用它做 StatusText。
+        /// </summary>
+        public string FailureReason { get; set; }
 
         public string Message {
             get { return _Message; }
@@ -164,7 +180,7 @@ namespace Jvedio.Core.Tasks
         /// 启动任务。已经在跑就直接返回，避免重复进入。
         /// <para>
         /// <see cref="DoWork"/> 里抛出的异常会被这里捕获并转成一条错误日志，
-        /// 然后走 <see cref="FinalizeWithCancel"/> 收尾，不会让异常逃逸到调用方。
+        /// 然后走 <see cref="FinalizeWithFault"/> 按"失败"收尾，不会让异常逃逸到调用方。
         /// </para>
         /// </summary>
         public void Start()
@@ -180,7 +196,8 @@ namespace Jvedio.Core.Tasks
             } catch (Exception e) {
                 Logger?.Error(e.ToString());
                 Logger?.Error(e.StackTrace);
-                FinalizeWithCancel();
+                // 异常是"失败"，不是用户取消：不能记成 Canceled
+                FinalizeWithFault(e.Message);
             }
         }
 
@@ -196,11 +213,12 @@ namespace Jvedio.Core.Tasks
             }
         }
 
-        /// <summary>复位后重新开始：清空消息、状态文案、成功与取消标记。</summary>
+        /// <summary>复位后重新开始：清空消息、状态文案、成功/取消/失败标记与失败原因。</summary>
         public void Restart()
         {
             Message = string.Empty;
             StatusText = string.Empty;
+            FailureReason = string.Empty;
             Success = false;
             Canceled = false;
             Status = System.Threading.Tasks.TaskStatus.WaitingToRun;
@@ -216,6 +234,34 @@ namespace Jvedio.Core.Tasks
             Success = false;
             Logger?.Info(Jvedio.Common.DateHelper.ToReadableTime(ElapsedMilliseconds));
             OnCanceled(null);
+        }
+
+        /// <summary>
+        /// 失败收尾：置为 <see cref="System.Threading.Tasks.TaskStatus.Faulted"/>（界面按"失败"显示，不是"取消"），
+        /// 保留失败原因摘要，记录耗时。
+        /// <para>
+        /// 与 <see cref="FinalizeWithCancel"/> 的区别：那条路把任何异常都记成"取消"，
+        /// 于是刮削失败与用户主动取消在界面上完全一样，无法区分。
+        /// </para>
+        /// <para>
+        /// 仍然补发 <c>onCompleted</c>：它是 <c>BaseManager.RunningCount</c> 唯一的递减来源，
+        /// 不发的话失败任务会让运行计数永远减不下去（与 <c>ScanTask.FailScan</c> 的做法一致）。
+        /// 不补发 <c>onError</c>：批量下载时每个失败都弹一个对话框会淹没用户，失败原因由 StatusText 承载。
+        /// </para>
+        /// </summary>
+        public void FinalizeWithFault(string reason)
+        {
+            Running = false;
+            Success = false;
+            Canceled = false;
+            FailureReason = reason ?? string.Empty;
+            // 先写 FailureReason 再置状态：Status 的 setter 会用它填 StatusText
+            Status = System.Threading.Tasks.TaskStatus.Faulted;
+            StopWatch();
+            if (!string.IsNullOrEmpty(FailureReason))
+                Logger?.Error(FailureReason);
+            Logger?.Info(Jvedio.Common.DateHelper.ToReadableTime(ElapsedMilliseconds));
+            OnCompleted(null);
         }
 
         public void StartWatch()

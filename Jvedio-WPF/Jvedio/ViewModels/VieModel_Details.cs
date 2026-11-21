@@ -227,55 +227,65 @@ namespace Jvedio.ViewModel
 
         public void Load(long dataID)
         {
-            if (LoadingData)
+            if (LoadingData) {
+                // 闸门被占：以前这里静默 return，表现为"翻片/刷新没反应"；至少留下一条日志便于定位
+                Logger.Warn($"skip load data[{dataID}]: previous load not finished");
                 return;
+            }
             LoadingData = true;
-            Logger.Info($"begin load data[{dataID}]");
-            // 释放图片内存
-            if (CurrentVideo != null) {
-                CurrentVideo.SmallImage = null;
-                CurrentVideo.BigImage = null;
-                for (int i = 0; i < CurrentVideo.PreviewImageList.Count; i++) {
-                    CurrentVideo.PreviewImageList[i] = null;
+            try {
+                Logger.Info($"begin load data[{dataID}]");
+                // 释放图片内存
+                if (CurrentVideo != null) {
+                    CurrentVideo.SmallImage = null;
+                    CurrentVideo.BigImage = null;
+                    for (int i = 0; i < CurrentVideo.PreviewImageList.Count; i++) {
+                        CurrentVideo.PreviewImageList[i] = null;
+                    }
                 }
-            }
 
-            if (CurrentActorList != null) {
-                for (int i = 0; i < CurrentActorList.Count; i++) {
-                    CurrentActorList[i].SmallImage = null;
+                if (CurrentActorList != null) {
+                    for (int i = 0; i < CurrentActorList.Count; i++) {
+                        CurrentActorList[i].SmallImage = null;
+                    }
                 }
-            }
 
-            WindowDetails.DataID = dataID;
+                WindowDetails.DataID = dataID;
 
-            // todo 事务下导致阻塞
-            metaDataMapper.IncreaseFieldById("ViewCount", dataID); // 访问次数+1
-            Logger.Info($"view count ++");
+                // todo 事务下导致阻塞
+                metaDataMapper.IncreaseFieldById("ViewCount", dataID); // 访问次数+1
+                Logger.Info($"view count ++");
 
-            Video video = Video.GetById(dataID);
-            if (video == null) {
+                Video video = Video.GetById(dataID);
+                if (video == null)
+                    return;
+
+                CurrentVideo = video;
+                // 磁力
+                List<Magnet> magnets = magnetsMapper.SelectList(new SelectWrapper<Magnet>().Eq("DataID", dataID));
+                if (magnets?.Count > 0) {
+                    try {
+                        CurrentVideo.Magnets = magnets.OrderByDescending(arg => arg.Size)
+                            .ThenByDescending(arg => arg.Releasedate)
+                            .ThenByDescending(arg => string.Join(" ", arg.Tags).Length).ToList();
+                        Logger.Info($"set magnets");
+                    } catch (Exception ex) {
+                        Logger.Error(ex);
+                    }
+                }
+
+                if (InfoSelectedIndex == 1)
+                    Jvedio.Core.Utils.SafeAsync.Fire(LoadVideoInfo, nameof(LoadVideoInfo));
+                QueryCompleted?.Invoke(this, new EventArgs());
+                Logger.Info($"load complete");
+            } catch (Exception ex) {
+                // 不静默：中途异常（含异步加载抛错）必须留下日志，否则只看到界面卡住
+                Logger.Error($"load data[{dataID}] failed: {ex}");
+            } finally {
+                // 闸门必须复位：以前只在异步委托最后一行复位，中途任何异常都会让它永久为 true，
+                // 之后所有翻片/刷新都被静默吞掉、窗口看起来假死
                 LoadingData = false;
-                return;
             }
-
-            CurrentVideo = video;
-            // 磁力
-            List<Magnet> magnets = magnetsMapper.SelectList(new SelectWrapper<Magnet>().Eq("DataID", dataID));
-            if (magnets?.Count > 0) {
-                try {
-                    CurrentVideo.Magnets = magnets.OrderByDescending(arg => arg.Size)
-                        .ThenByDescending(arg => arg.Releasedate)
-                        .ThenByDescending(arg => string.Join(" ", arg.Tags).Length).ToList();
-                    Logger.Info($"set magnets");
-                } catch (Exception ex) {
-                    Logger.Error(ex);
-                }
-            }
-
-            if (InfoSelectedIndex == 1)
-                Jvedio.Core.Utils.SafeAsync.Fire(LoadVideoInfo, nameof(LoadVideoInfo));
-            QueryCompleted?.Invoke(this, new EventArgs());
-            Logger.Info($"load complete");
         }
 
         public void LoadViewAssocData()

@@ -20,6 +20,7 @@ using System.Collections.Specialized;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -43,12 +44,18 @@ namespace Jvedio
 
         #region "静态属性"
 
-        private delegate void LoadActorDelegate(ActorInfo actor);
+        private delegate void LoadActorDelegate(ActorInfo actor, int sequence);
 
-        private void LoadActor(ActorInfo actor) => vieModel.CurrentActorList.Add(actor);
+        private void LoadActor(ActorInfo actor, int sequence)
+        {
+            // 序号过期 = 已经切到别的影片，旧演员的回写丢弃
+            if (IsObsoleteLoad(sequence))
+                return;
+            vieModel.CurrentActorList.Add(actor);
+        }
 
-        private delegate void LoadExtraImageDelegate(BitmapSource bitmapSource);
-        private delegate void LoadExtraPathDelegate(string path);
+        private delegate void LoadExtraImageDelegate(BitmapSource bitmapSource, int sequence);
+        private delegate void LoadExtraPathDelegate(string path, int sequence);
 
         public Action<long> onViewAssoData;
 
@@ -77,7 +84,22 @@ namespace Jvedio
 
         public long DataID { get; set; }
 
-        private bool CancelLoadImage { get; set; }// 切换到下一个影片时停止加载图片
+        /// <summary>
+        /// 图片/演员加载序号：每次开始一次新的加载就自增。异步回调返回后先比序号，
+        /// 不一致说明已经切到别的影片，结果必须丢弃（否则上一部的剧照/演员会塞进下一部）。
+        /// 用它取代原来的 <c>CancelLoadImage</c> 布尔取消标志——那个标志在切换处"置 true 后立刻置 false"，
+        /// 相当于从没取消过。
+        /// </summary>
+        private int LoadImageSequence;
+
+        /// <summary>开始一次新的加载：序号自增，之前所有在途的加载任务立刻失效。</summary>
+        private int BeginLoadImage() => Interlocked.Increment(ref LoadImageSequence);
+
+        /// <summary>当前序号（给不主动开启新加载的调用方用，例如演员刷新）。</summary>
+        private int CurrentLoadSequence => Volatile.Read(ref LoadImageSequence);
+
+        /// <summary>回调所属的加载是否已经过期；过期就必须丢弃，不能再写 UI。</summary>
+        private bool IsObsoleteLoad(int sequence) => sequence != Volatile.Read(ref LoadImageSequence);
 
         /// <summary>
         /// 进度条
@@ -111,11 +133,19 @@ namespace Jvedio
 
             vieModel = new VieModel_Details(this);
             vieModel.QueryCompleted += async delegate {
-                await LoadImage(vieModel.ShowScreenShot);
-                ShowMagnets();
-                ShowActor();
-                Jvedio.Core.Utils.SafeAsync.Fire(vieModel.GetLabels, nameof(vieModel.GetLabels));
-                vieModel.LoadingData = false;
+                try {
+                    bool ok = await LoadImage(vieModel.ShowScreenShot);
+                    if (!ok) return; // 已切到别的影片，本次结果整体丢弃
+                    ShowMagnets();
+                    ShowActor();
+                    Jvedio.Core.Utils.SafeAsync.Fire(vieModel.GetLabels, nameof(vieModel.GetLabels));
+                } catch (Exception ex) {
+                    // 图片/演员加载异常不能静默：记日志，并且不能把闸门和界面留在坏状态
+                    Logger.Error(ex);
+                } finally {
+                    // 闸门兜底复位（VM 内的 finally 同样会复位，这里防止异步段异常后仍为 true）
+                    vieModel.LoadingData = false;
+                }
             };
         }
 
@@ -183,7 +213,9 @@ namespace Jvedio
                         vieModel.CurrentVideo.PreviewImagePathList = new ObservableCollection<string>();
                     if (vieModel.CurrentVideo.PreviewImageList == null)
                         vieModel.CurrentVideo.PreviewImageList = new ObservableCollection<BitmapSource>();
-                    await LoadImage(true);
+                    // LoadImage 返回 false 表示期间已切到别的影片：本次截图结果整批丢弃
+                    if (!await LoadImage(true))
+                        return;
                     vieModel.ScreenShotCount = vieModel.CurrentVideo.PreviewImagePathList.Count;
                 }
             });
@@ -274,18 +306,23 @@ namespace Jvedio
 
         public async void ShowActor()
         {
+            // 捕获本次加载对应的影片与序号：中途切片后，旧任务的所有回写都要作废
+            int sequence = CurrentLoadSequence;
+            Video video = vieModel.CurrentVideo;
             try {
+                if (video == null || IsObsoleteLoad(sequence))
+                    return;
                 vieModel.CurrentActorList = new ObservableCollection<ActorInfo>();
 
                 // 加载演员
-                if (vieModel.CurrentVideo.ActorInfos != null) {
-                    for (int i = 0; i < vieModel.CurrentVideo.ActorInfos.Count; i++) {
-                        if (CancelLoadImage)
+                if (video.ActorInfos != null) {
+                    for (int i = 0; i < video.ActorInfos.Count; i++) {
+                        if (IsObsoleteLoad(sequence))
                             break;
-                        ActorInfo actorInfo = vieModel.CurrentVideo.ActorInfos[i];
+                        ActorInfo actorInfo = video.ActorInfos[i];
 
                         // 加载图片
-                        string imagePath = actorInfo.GetImagePath(vieModel.CurrentVideo.Path);
+                        string imagePath = actorInfo.GetImagePath(video.Path);
                         BitmapImage smallimage = ImageCache.Get(imagePath);
                         if (smallimage == null) {
                             smallimage = MetaData.DefaultActorImage;
@@ -307,7 +344,7 @@ namespace Jvedio
                         }
 
                         actorInfo.SmallImage = smallimage;
-                        await App.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background, new LoadActorDelegate(LoadActor), actorInfo);
+                        await App.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background, new LoadActorDelegate(LoadActor), actorInfo, sequence);
                     }
                 }
             } catch (Exception ex) {
@@ -510,7 +547,8 @@ namespace Jvedio
         {
             if (DataIDs.Count == 0)
                 return;
-            CancelLoadImage = true;
+            // 让在途的图片/演员加载立刻作废：序号自增后，旧回调比对失败会自行丢弃
+            BeginLoadImage();
             long nextID = 0L;
             for (int i = 0; i < DataIDs.Count; i++) {
                 long id = DataIDs[i];
@@ -525,7 +563,6 @@ namespace Jvedio
             }
 
             if (nextID > 0) {
-                CancelLoadImage = false;
                 vieModel.Load(nextID);
                 vieModel.SelectImageIndex = 0;
                 RemoveNewAddTag();
@@ -536,7 +573,8 @@ namespace Jvedio
         {
             if (DataIDs.Count == 0)
                 return;
-            CancelLoadImage = true;
+            // 让在途的图片/演员加载立刻作废：序号自增后，旧回调比对失败会自行丢弃
+            BeginLoadImage();
 
             long nextID = 0L;
             for (int i = 0; i < DataIDs.Count; i++) {
@@ -552,7 +590,6 @@ namespace Jvedio
             }
 
             if (nextID > 0) {
-                CancelLoadImage = false;
                 vieModel.Load(nextID);
                 vieModel.SelectImageIndex = 0;
                 RemoveNewAddTag();
@@ -723,7 +760,6 @@ namespace Jvedio
             if (idx >= DataIDs.Count)
                 idx = 0;
             if (idx >= 0 && idx < DataIDs.Count) {
-                CancelLoadImage = false;
                 vieModel.Load(DataIDs[idx]);
                 vieModel.SelectImageIndex = 0;
             } else {
@@ -810,9 +846,14 @@ namespace Jvedio
                 PlayVideo(sender, new MouseButtonEventArgs(InputManager.Current.PrimaryMouseDevice, 0, MouseButton.Left));
         }
 
-        private void SetImage(int idx)
+        private void SetImage(int idx) => SetImage(idx, CurrentLoadSequence);
+
+        /// <summary>
+        /// 设置大图/遮罩。带序号的重载供异步加载回调使用：序号已过期就直接丢弃，不能把旧影片的图写进新界面。
+        /// </summary>
+        private void SetImage(int idx, int sequence)
         {
-            if (CancelLoadImage)
+            if (IsObsoleteLoad(sequence))
                 return;
             if (vieModel.CurrentVideo.PreviewImageList.Count == 0) {
                 // 设置为默认图片
@@ -1068,16 +1109,17 @@ namespace Jvedio
             }
         }
 
+        /// <summary>
+        /// 清空当前影片预览图占用的内存。取消语义已交给加载序号，这里不再碰任何取消标志
+        /// （原来在方法内"先置 true 再置 false"，等于从没取消过）。
+        /// </summary>
         private void DisposeImage()
         {
-            CancelLoadImage = true;
             if (vieModel.CurrentVideo.PreviewImageList != null) {
                 for (int i = 0; i < vieModel.CurrentVideo.PreviewImageList.Count; i++) {
                     vieModel.CurrentVideo.PreviewImageList[i] = null;
                 }
             }
-
-            CancelLoadImage = false;
         }
 
         private void AddBigImageToPreviewList()
@@ -1096,12 +1138,17 @@ namespace Jvedio
 
         private async Task<bool> LoadImage(bool isScreenShot = false)
         {
+            // 本次加载的序号：之后每一处异步回写都要先比对它，过期即丢弃（切片后旧任务不能写进新界面）
+            int sequence = BeginLoadImage();
             scrollViewer.ScrollToHorizontalOffset(0);
 
             // 加载大图到预览图
             DisposeImage();
 
+            // 影片在入口处捕获，后续一律用它（原来 LoadExtraImage/LoadExtraPath 现取 CurrentVideo，导致串页）
             Video video = vieModel.CurrentVideo;
+            if (video == null)
+                return false;
 
             video.PreviewImageList = new ObservableCollection<BitmapSource>();
             video.PreviewImagePathList = new ObservableCollection<string>();
@@ -1111,16 +1158,16 @@ namespace Jvedio
 
             await Task.Run(async () => {
                 await App.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)delegate {
+                    if (IsObsoleteLoad(sequence))
+                        return;
                     imageItemsControl.ItemsSource = video.PreviewImageList;
-                    SetImage(0);
+                    SetImage(0, sequence);
                 });
             });
 
             // 扫描预览图目录
             List<string> screenShotList = await GetImageList(video.GetScreenShot());
             List<string> imageList = await GetImageList(video.GetExtraImage());
-            vieModel.PreviewImageCount = imageList.Count;
-            vieModel.ScreenShotCount = screenShotList.Count;
 
             List<string> imagePathList = new List<string>();
 
@@ -1130,16 +1177,31 @@ namespace Jvedio
                 imagePathList = imageList;
             }
 
+            // 已经切到别的影片：计数与列表都不要再写，直接作废本次加载
+            if (IsObsoleteLoad(sequence))
+                return false;
+
+            vieModel.PreviewImageCount = imageList.Count;
+            vieModel.ScreenShotCount = screenShotList.Count;
+
             // 加载预览图/截图
             foreach (var path in imagePathList) {
-                await App.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background, new LoadExtraImageDelegate(LoadExtraImage), BitmapImageFromFile(path));
-                await App.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background, new LoadExtraPathDelegate(LoadExtraPath), path);
-                if (CancelLoadImage)
+                if (IsObsoleteLoad(sequence))
                     break;
+                BitmapSource bitmapSource;
+                try {
+                    bitmapSource = BitmapImageFromFile(path);
+                } catch (Exception ex) {
+                    // 单张坏图不能中断整批，也不能静默
+                    Logger.Error($"加载图片失败: {path} => {ex.Message}");
+                    continue;
+                }
+                await App.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background, new LoadExtraImageDelegate(LoadExtraImage), bitmapSource, sequence);
+                await App.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background, new LoadExtraPathDelegate(LoadExtraPath), path, sequence);
             }
 
-            SetImage(0);
-            return true;
+            SetImage(0, sequence);
+            return !IsObsoleteLoad(sequence);
         }
 
         private async Task<List<string>> GetImageList(string imagePath)
@@ -1157,17 +1219,25 @@ namespace Jvedio
             });
         }
 
-        private void LoadExtraImage(BitmapSource bitmapSource)
+        private void LoadExtraImage(BitmapSource bitmapSource, int sequence)
         {
-            vieModel.CurrentVideo.PreviewImageList.Add(bitmapSource);
+            // 序号过期 = 已经切到别的影片，旧剧照必须丢弃（否则上一部的剧照会塞进下一部）
+            if (IsObsoleteLoad(sequence))
+                return;
+            Video video = vieModel.CurrentVideo;
+            if (video?.PreviewImageList != null)
+                video.PreviewImageList.Add(bitmapSource);
         }
 
 
 
-        private void LoadExtraPath(string path)
+        private void LoadExtraPath(string path, int sequence)
         {
-            if (vieModel.CurrentVideo.PreviewImagePathList != null)
-                vieModel.CurrentVideo.PreviewImagePathList.Add(path);
+            if (IsObsoleteLoad(sequence))
+                return;
+            Video video = vieModel.CurrentVideo;
+            if (video?.PreviewImagePathList != null)
+                video.PreviewImagePathList.Add(path);
         }
 
         private async void ExtraImageRadioButton_Click(object sender, RoutedEventArgs e)

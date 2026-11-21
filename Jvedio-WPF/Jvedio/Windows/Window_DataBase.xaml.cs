@@ -160,6 +160,15 @@ namespace Jvedio
                 return;
             }
 
+            // 规范化扫描目录（去引号、补全分隔符、忽略大小写），后面的判断全部基于它
+            string[] normalizedScanPaths = NormalizeScanDirs(scanPaths);
+            if (normalizedScanPaths.Length == 0) {
+                // 守卫：扫描目录全为空串时同样视为"未设置路径"。
+                // 绝不能在这种状态下跑下去——空目录列表会让"所有目录都不包含"永远成立，一次删掉全库。
+                MessageNotify.Error(LangManager.GetValueByKey("LibraryNotSetPath"));
+                return;
+            }
+
             Running = true;
             RunProgress = 0;
             Log("开始执行任务：【删除不位于启动时扫描】目录中的影片");
@@ -174,21 +183,22 @@ namespace Jvedio
                 }
 
                 int totalCount = metaDatas.Count;
+                // 确认框里列出前几条将被删除的路径样例，让用户能一眼看出是不是误判（只报数量看不出来）
+                const int SAMPLE_LIMIT = 5;
+                List<string> samples = new List<string>();
                 for (int i = 0; i < totalCount; i++) {
                     MetaData data = metaDatas[i];
                     string path = data.Path;
                     if (string.IsNullOrEmpty(path)) {
                         toDelete.Add(data.DataID.ToString());
+                        if (samples.Count < SAMPLE_LIMIT) samples.Add("(空路径)");
                         continue;
                     }
 
-                    foreach (string dir in scanPaths) {
-                        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(dir))
-                            continue;
-                        if (path.IndexOf(dir) < 0) {
-                            toDelete.Add(data.DataID.ToString());
-                            break;
-                        }
+                    // AND 语义：所有扫描目录都不包含该路径时，才算"不在扫描目录中"
+                    if (IsOutsideAllScanDirs(path, normalizedScanPaths)) {
+                        toDelete.Add(data.DataID.ToString());
+                        if (samples.Count < SAMPLE_LIMIT) samples.Add(path);
                     }
                     RunProgress = (int)((double)i / (double)totalCount * 100);
                 }
@@ -201,8 +211,12 @@ namespace Jvedio
                     return;
                 }
                 bool confirm = false;
+                // 样例逐行列出，最多 SAMPLE_LIMIT 条
+                string sampleText = samples.Count > 0
+                    ? Environment.NewLine + string.Join(Environment.NewLine, samples.Select(arg => "  " + arg))
+                    : string.Empty;
                 await Dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)delegate {
-                    confirm = (bool)new MsgBox($"{LangManager.GetValueByKey("IsToDeleteFromLibrary")} {toDelete.Count} {LangManager.GetValueByKey("VideoNotInScanStatupDir")}")
+                    confirm = (bool)new MsgBox($"{LangManager.GetValueByKey("IsToDeleteFromLibrary")} {toDelete.Count} {LangManager.GetValueByKey("VideoNotInScanStatupDir")}{sampleText}")
                          .ShowDialog(this);
                 });
 
@@ -229,5 +243,90 @@ namespace Jvedio
                 return;
             }
         }
+
+        #region "扫描目录前缀比较"
+
+        /// <summary>
+        /// 规范化单个扫描目录，供目录前缀比较：
+        /// <list type="bullet">
+        /// <item>去掉粘贴时带的空白与引号；</item>
+        /// <item>统一分隔符（<c>/</c> → <c>\</c>），并用 <see cref="Path.GetFullPath(string)"/> 消掉 <c>.</c> 与重复分隔符；</item>
+        /// <item>末尾补一个分隔符——这是防"前缀误判"的关键：<c>D:\a\b</c> 必须规范成 <c>D:\a\b\</c>，
+        /// 否则 <c>D:\a\bc\x.mp4</c> 会被误判成在 <c>D:\a\b</c> 里面；</item>
+        /// <item>大小写不在这里处理，由比较时用 <see cref="StringComparison.OrdinalIgnoreCase"/> 忽略。</item>
+        /// </list>
+        /// 非法路径原样（仅统一分隔符）参与比较；返回空串表示该目录无效。
+        /// </summary>
+        private static string NormalizeDirPrefix(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir))
+                return string.Empty;
+
+            string normalized = dir.Trim().Trim('"')
+                .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+            if (normalized.Length == 0)
+                return string.Empty;
+            try {
+                normalized = Path.GetFullPath(normalized);
+            } catch {
+                // 非法路径（如含通配符）保持原样
+            }
+            if (!normalized.EndsWith(Path.DirectorySeparatorChar.ToString()))
+                normalized += Path.DirectorySeparatorChar;
+            return normalized;
+        }
+
+        /// <summary>规范化扫描目录列表：逐个规范化、丢弃空项、忽略大小写去重。</summary>
+        private static string[] NormalizeScanDirs(IEnumerable<string> scanDirs)
+        {
+            if (scanDirs == null)
+                return new string[0];
+            return scanDirs
+                .Select(NormalizeDirPrefix)
+                .Where(arg => arg.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+
+        /// <summary>规范化影片路径：与目录前缀比较相关的部分做同样处理（分隔符、<c>.</c>、多余分隔符）。</summary>
+        private static string NormalizeFilePath(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return string.Empty;
+            string normalized = path.Trim().Trim('"')
+                .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+            try {
+                normalized = Path.GetFullPath(normalized);
+            } catch {
+                // 非法路径保持原样
+            }
+            return normalized;
+        }
+
+        /// <summary>
+        /// 判断影片路径是否在<b>所有</b>扫描目录之外（AND 语义）：
+        /// 只有"每个扫描目录都不包含它"才返回 true；命中任意一个目录前缀即返回 false（保留）。
+        /// <para>
+        /// 空目录列表一律返回 false（不做判定），防止"所有目录都不包含"恒成立把全库判为待删。
+        /// 路径比较忽略大小写，且比较的是带尾部分隔符的目录前缀。
+        /// </para>
+        /// </summary>
+        private static bool IsOutsideAllScanDirs(string path, string[] normalizedDirs)
+        {
+            if (normalizedDirs == null || normalizedDirs.Length == 0)
+                return false;
+
+            string normalizedPath = NormalizeFilePath(path);
+            if (normalizedPath.Length == 0)
+                return true;
+
+            foreach (string dir in normalizedDirs) {
+                if (normalizedPath.StartsWith(dir, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            return true;
+        }
+
+        #endregion
     }
 }

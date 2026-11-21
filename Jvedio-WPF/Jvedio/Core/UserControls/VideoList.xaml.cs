@@ -690,8 +690,9 @@ namespace Jvedio.Core.UserControls
                     }
 
                     if (!changed) {
+                        // 无需改名：只跳过这一条，不能 break —— 那会跳出整个 foreach，后面的影片一个都不改名
                         //logger.Info(LangManager.GetValueByKey("SameFileNameToOrigin"));
-                        break;
+                        continue;
                     }
 
                     for (int i = 0; i < newPath.Length; i++) {

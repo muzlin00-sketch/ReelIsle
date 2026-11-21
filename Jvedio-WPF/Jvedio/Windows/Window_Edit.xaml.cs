@@ -83,9 +83,14 @@ namespace Jvedio
                 } else {
                     SuperControls.Style.MessageNotify.Error(SuperControls.Style.LangManager.GetValueByKey("Message_Fail"));
                 }
-                vieModel.Saving = false;
             } catch (Exception ex) {
                 Jvedio.App.Logger.Error(ex);
+                // 只写日志会让保存按钮永久灰掉（IsEnabled 绑 Saving 取反），必须给用户可见提示并带异常摘要
+                SuperControls.Style.MessageCard.Error(
+                    $"{SuperControls.Style.LangManager.GetValueByKey("Message_Fail")}：{ex.Message}");
+            } finally {
+                // 无论成功、失败还是抛异常都要复位 Saving，否则保存按钮永久禁用、只能关窗重开
+                vieModel.Saving = false;
             }
         }
 

@@ -1,4 +1,4 @@
-﻿<UserControl
+<UserControl
     x:Class="Jvedio.Core.UserControls.Tasks.TaskList"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -187,6 +187,12 @@
                                                     <Setter Property="Foreground" Value="Red" />
                                                     <Setter Property="Spin" Value="False" />
                                                 </DataTrigger>
+                                                <!--  失败：与"取消"区分开，图标同样是叉，但文案由 StatusText 显示失败原因  -->
+                                                <DataTrigger Binding="{Binding Status, Mode=OneWay}" Value="Faulted">
+                                                    <Setter Property="Icon" Value="TimesCircle" />
+                                                    <Setter Property="Foreground" Value="Red" />
+                                                    <Setter Property="Spin" Value="False" />
+                                                </DataTrigger>
                                                 <DataTrigger Binding="{Binding Status, Mode=OneWay}" Value="WaitingToRun">
                                                     <Setter Property="Icon" Value="Hourglass" />
                                                     <Setter Property="Foreground" Value="{DynamicResource Control.Disabled.Background}" />
@@ -341,6 +347,10 @@
                                                 <DataTrigger Binding="{Binding Status, Mode=OneWay}" Value="Canceled">
                                                     <Setter Property="IsEnabled" Value="True" />
                                                 </DataTrigger>
+                                                <!--  失败的任务同样允许重试  -->
+                                                <DataTrigger Binding="{Binding Status, Mode=OneWay}" Value="Faulted">
+                                                    <Setter Property="IsEnabled" Value="True" />
+                                                </DataTrigger>
                                             </Style.Triggers>
 
                                         </Style>
@@ -364,6 +374,10 @@
                                                     <Setter Property="IsEnabled" Value="True" />
                                                 </DataTrigger>
                                                 <DataTrigger Binding="{Binding Status, Mode=OneWay}" Value="Canceled">
+                                                    <Setter Property="IsEnabled" Value="True" />
+                                                </DataTrigger>
+                                                <!--  失败任务允许查看详情/日志  -->
+                                                <DataTrigger Binding="{Binding Status, Mode=OneWay}" Value="Faulted">
                                                     <Setter Property="IsEnabled" Value="True" />
                                                 </DataTrigger>
                                             </Style.Triggers>

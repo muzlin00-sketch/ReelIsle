@@ -135,7 +135,9 @@ namespace Jvedio.Core.Tasks
                     if (task.Status == TaskStatus.RanToCompletion) {
                         DoneList.Add(task);
                         WorkingList.RemoveAt(i);
-                    } else if (task.Status == TaskStatus.Canceled) {
+                    } else if (task.Status == TaskStatus.Canceled || task.Status == TaskStatus.Faulted) {
+                        // 失败（Faulted）同样是结束态：不移出运行区会永久占用并发槽，
+                        // 调度循环的退出条件也就永远不成立（任务卡在"运行中"）
                         CanceledList.Add(task);
                         WorkingList.RemoveAt(i);
                     }
@@ -161,7 +163,7 @@ namespace Jvedio.Core.Tasks
                     T task = WaitingQueue.Dequeue();
                     if (task.Status == TaskStatus.WaitingToRun)
                         WorkingList.Add(task);
-                    else if (task.Status == TaskStatus.Canceled)
+                    else if (task.Status == TaskStatus.Canceled || task.Status == TaskStatus.Faulted)
                         CanceledList.Add(task);
                     else if (task.Status == TaskStatus.RanToCompletion)
                         DoneList.Add(task);

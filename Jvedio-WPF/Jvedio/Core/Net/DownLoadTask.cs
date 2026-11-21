@@ -96,7 +96,8 @@ namespace Jvedio.Core.Net
             if (video == null || video.DataID <= 0) {
                 Message = $"不存在 DataID={DataID} 的资源";
                 Logger.Error(Message);
-                FinalizeWithCancel();
+                // 收尾交给 DoWork 的 catch（按失败收尾）：这里若先 FinalizeWithCancel 会记成"取消"，
+                // 并让 RunningCount 被减两次
                 throw new Exception(Message);
             }
 
@@ -110,12 +111,10 @@ namespace Jvedio.Core.Net
                         // todo 显示到界面上
                         Message = ex.Message;
                         Logger.Error(Message);
-                        FinalizeWithCancel();
                         throw ex;
                     } catch (DllLoadFailedException ex) {
                         Message = ex.Message;
                         Logger.Error(Message);
-                        FinalizeWithCancel();
                         throw ex;
                     }
                 } else {
@@ -367,10 +366,9 @@ namespace Jvedio.Core.Net
                 }
 
                 await Task.Delay(Delay.INFO);
-                // 发生了错误，停止下载
-                FinalizeWithCancel();
-                // 但是已经请求了网址，所以视为完成，并加入到长时间等待队列
-                Status = TaskStatus.Canceled;
+                // 发生了错误：走失败路径（Faulted），不能记成"取消"——否则与用户主动取消无法区分。
+                // 注意 FinalizeWithFault 会保留 Message 作为失败原因摘要。
+                FinalizeWithFault(string.IsNullOrEmpty(Message) ? "同步信息失败" : Message);
                 return false;
             } else {
                 StatusText = "2.1 同步信息成功";
@@ -421,7 +419,8 @@ namespace Jvedio.Core.Net
                         dict = await GetDataInfo(video, downLoader, header, (h) => { header = h; });
                     } catch (Exception ex) {
                         Logger.Error(ex.Message);
-                        FinalizeWithCancel();
+                        // 刮削异常是失败，不是取消
+                        FinalizeWithFault(ex.Message);
                         return;
                     }
                     if (dict != null && dict.ContainsKey("PluginID") && dict["PluginID"] is string PluginID)
@@ -434,6 +433,9 @@ namespace Jvedio.Core.Net
                     //success = true;
                     if (!success) {
                         dict = null;
+                        // CheckDataInfo 已经按失败（Faulted）收尾时，不能再被 FinalizeWithCancel 盖成"取消"
+                        if (Status == TaskStatus.Faulted)
+                            return;
                         StatusText = "2.1. 校验信息不通过";
                         FinalizeWithCancel();
                         return;
