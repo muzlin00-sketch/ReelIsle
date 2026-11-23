@@ -166,8 +166,16 @@ namespace Jvedio
         private void InitLanServer()
         {
             try {
-                if (!ConfigManager.Settings.EnableLanServer)
+                if (!ConfigManager.Settings.EnableLanServer) {
+                    // 上次成功启动时是启用状态，本次进程启动会先做早期监听；
+                    // 配置里已关闭就必须把它收掉，否则端口会一直回预热页。
+                    if (App.LanServer != null && App.LanServer.IsWarming) {
+                        App.LanServer.Stop();
+                        App.LanServer = null;
+                        Logger.Info("[lan] early bind cancelled: lan disabled in settings");
+                    }
                     return;
+                }
 
                 if (App.LanServer == null)
                     App.LanServer = new Jvedio.Core.Lan.LanServer();

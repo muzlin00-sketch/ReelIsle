@@ -44,8 +44,27 @@ namespace Jvedio
 
         public static void Init()
         {
+            // 早期绑定必须放在最前面（App 静态构造的第一段代码）：
+            // 只读 data\<用户>\lan_early.json + bind 端口，不碰配置/数据库/WPF 资源，
+            // 让「网页打不开」的窗口从约 9 秒缩短到装配件之前。
+            // 读不到缓存就返回 null，初始化完成后仍走原来的启动路径。
+            Jvedio.Core.Lan.LanServer earlyServer = null;
+            string earlyBindError = null;
+            try {
+                earlyServer = Jvedio.Core.Lan.LanServer.TryStartEarly(out earlyBindError);
+            } catch (Exception ex) {
+                // 早期绑定自身的任何异常都不许影响启动
+                earlyBindError = ex.Message;
+            }
 
             Logger = Jvedio.Core.Logs.Logger.Instance;
+
+            if (earlyServer != null) {
+                LanServer = earlyServer;
+                Logger.Info($"[lan] early bind on {earlyServer.Port} (warming)");
+            } else if (!string.IsNullOrEmpty(earlyBindError)) {
+                Logger.Warn($"[lan] early bind failed: {earlyBindError}");
+            }
 
             // SafeAsync 在跨平台层，不能直接引用 App.Logger，这里注入桌面端的记录方式
             Jvedio.Core.Utils.SafeAsync.ErrorHandler = (ex) => Logger?.Error(ex);

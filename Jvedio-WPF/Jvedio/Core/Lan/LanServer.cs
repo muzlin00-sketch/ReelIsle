@@ -35,7 +35,25 @@ namespace Jvedio.Core.Lan
 
         private CancellationTokenSource _Cts;
 
+        /// <summary>
+        /// 预热期标记：true 时只返回「正在启动」页，不碰数据库、不路由。
+        /// <para>
+        /// 用 volatile 而不是普通字段：写线程是 UI 线程（<c>Start</c>），
+        /// 读线程是每条连接上的线程池线程，没有同步点。
+        /// </para>
+        /// </summary>
+        private volatile bool _Warming;
+
+        /// <summary>
+        /// 进程启动时刻，用于预热页显示「已等待 N 秒」。
+        /// 取进程真实启动时间而不是 bind 时间，用户从双击到看到页面的等待也计入其中。
+        /// </summary>
+        private DateTime _StartedAt;
+
         public bool IsRunning { get; private set; }
+
+        /// <summary>是否处于预热期（端口已监听，但初始化未完成）。</summary>
+        public bool IsWarming => _Warming;
 
         public int Port { get; private set; }
 
@@ -137,16 +155,51 @@ namespace Jvedio.Core.Lan
 
 
         /// <summary>
-        /// 启动服务。
+        /// 早期绑定：进程刚启动、配置与数据库都还没就绪时先把端口占住。
+        /// <para>
+        /// 只做两件事：读一个几十字节的上次启动缓存、创建 <see cref="TcpListener"/>。
+        /// 读不到缓存（首次运行 / 文件损坏）就返回 null，完全退回原来的「初始化完成后再起」，
+        /// **绝不猜端口**——猜错等于抢别人的端口，比晚几秒更糟。
+        /// </para>
+        /// <para>
+        /// 成功后由调用方在 Logger 可用时补一条 <c>[lan] early bind</c> 日志；
+        /// 这里不能记日志：本方法在 App 静态构造里执行，此时 Logger 还没初始化。
+        /// </para>
         /// </summary>
-        /// <param name="port">监听端口</param>
-        public bool Start(int port = DEFAULT_PORT)
+        /// <param name="error">bind 失败原因；没有缓存时为 null。</param>
+        /// <returns>已处于预热监听的实例；无缓存或绑定失败时为 null。</returns>
+        public static LanServer TryStartEarly(out string error)
         {
-            if (IsRunning)
-                return true;
+            error = null;
 
+            int port;
+            if (!TryReadEarlyBindHint(out port))
+                return null;
+
+            var server = new LanServer();
+            // 先记启动时刻再 bind：否则第一个连接可能落在「已监听、_StartedAt 还是默认值」的缝隙里
+            server._StartedAt = GetProcessStartTime();
+
+            if (!server.Bind(port, warming: true)) {
+                error = server.LastError ?? "bind failed";
+                server.Stop();
+                return null;
+            }
+
+            // Bind 内部已经置了 _Warming=true（在 AcceptLoop 启动之前），
+            // 避免第一个连接抢在预热标记之前进来
+            return server;
+        }
+
+        /// <summary>
+        /// 只创建一次监听器。预热与正式启动共用它：
+        /// 预热期间只换响应内容，就绪后只把 <see cref="_Warming"/> 关掉，不重新 bind。
+        /// </summary>
+        private bool Bind(int port, bool warming)
+        {
             try {
                 Port = port;
+                _Warming = warming;
                 _Cts = new CancellationTokenSource();
 
                 // IPAddress.Any：监听所有网卡，局域网内其他设备可访问；无需特权
@@ -156,6 +209,57 @@ namespace Jvedio.Core.Lan
                 IsRunning = true;
                 LastError = null;
 
+                Task.Run(() => AcceptLoop(_Cts.Token));
+                return true;
+            } catch (Exception ex) {
+                LastError = ex.Message;
+                IsRunning = false;
+                _Warming = false;
+                Stop();
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 启动服务。
+        /// <para>
+        /// 如果 <see cref="TryStartEarly"/> 已经绑定了同一个端口，这里**不新建监听器**，
+        /// 只做「绑定管理器 + 关闭预热标记」；端口与配置不一致时才关掉重绑。
+        /// </para>
+        /// </summary>
+        /// <param name="port">监听端口</param>
+        public bool Start(int port = DEFAULT_PORT)
+        {
+            if (IsRunning) {
+                if (!_Warming)
+                    return true;
+
+                if (Port != port) {
+                    // 缓存里的端口与当前配置不一致（例如用户改端口后异常退出，配置没来得及保存时的极端情况）。
+                    // 先 Stop 再重绑：同一时刻只有一个 TcpListener，不会 AddressAlreadyInUse。
+                    App.Logger?.Info($"[lan] early bind port {Port} != config port {port}, rebinding");
+                    Stop();
+                } else {
+                    // 预热期结束：不重新 bind，只切换行为
+                    StreamTelemetry.Sink = LogStreamTelemetry;
+                    _Warming = false;
+
+                    App.Logger?.Info("[lan] warming off, serving normally");
+
+                    // 与正式启动路径保持一致：网页自检只看磁盘文件，不碰数据库
+                    CheckWebPageConsistency();
+                    if (!string.IsNullOrEmpty(WebPageWarning))
+                        App.Logger?.Warn($"网页文件自检：{WebPageWarning}");
+
+                    PersistEarlyBindHint(Port);
+                    return true;
+                }
+            }
+
+            if (!Bind(port, warming: false))
+                return false;
+
+            try {
                 // /stream 传输遥测：HttpProtocol.cs 在 Jvedio.Core（netstandard2.0）里，
                 // 不能引用 App.Logger，这里把日志出口注入进去。
                 // 用 Info 级（Release 下 Logger 级别是 Info，Debug 不落盘）。
@@ -170,13 +274,13 @@ namespace Jvedio.Core.Lan
                 if (!string.IsNullOrEmpty(WebPageWarning))
                     App.Logger?.Warn($"网页文件自检：{WebPageWarning}");
 
-                Task.Run(() => AcceptLoop(_Cts.Token));
+                // 记录本次成功启动的端口，供下次进程启动时早期 bind 使用
+                PersistEarlyBindHint(port);
                 return true;
             } catch (Exception ex) {
+                // 日志 / 自检异常不影响服务本身，与原实现保持一致
                 LastError = ex.Message;
-                IsRunning = false;
-                Stop();
-                return false;
+                return true;
             }
         }
 
@@ -190,8 +294,144 @@ namespace Jvedio.Core.Lan
             } finally {
                 _Listener = null;
                 IsRunning = false;
+                _Warming = false;
             }
         }
+
+        #region 早期绑定的端口缓存
+
+        /// <summary>
+        /// 早期绑定缓存的相对路径：data\&lt;用户名&gt;\lan_early.json。
+        /// <para>
+        /// 与 <c>PathManager.CurrentUserFolder</c> 同一条规则，但这里**不能**调 PathManager：
+        /// 它在静态构造里会加载 SuperControls.Style 并创建目录，而本方法要在进程最早期执行。
+        /// </para>
+        /// </summary>
+        private const string EarlyBindFileName = "lan_early.json";
+
+        private static string EarlyBindFilePath {
+            get {
+                return Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                    "data", Environment.UserName, EarlyBindFileName);
+            }
+        }
+
+        /// <summary>
+        /// 端口缓存的数据形状。字段名固定为 <c>port</c> / <c>enabled</c>，方便人工查看。
+        /// </summary>
+        public sealed class EarlyBindHint
+        {
+            [JsonProperty("port")]
+            public int Port { get; set; }
+
+            [JsonProperty("enabled")]
+            public bool Enabled { get; set; }
+        }
+
+        /// <summary>
+        /// 读取上次成功启动写下的端口。任何异常（不存在、损坏、字段非法）一律当作「没有」。
+        /// </summary>
+        private static bool TryReadEarlyBindHint(out int port)
+        {
+            port = 0;
+            try {
+                string file = EarlyBindFilePath;
+                if (!File.Exists(file))
+                    return false;
+
+                var hint = JsonConvert.DeserializeObject<EarlyBindHint>(File.ReadAllText(file));
+                if (hint == null || !hint.Enabled)
+                    return false;
+                if (hint.Port < 1024 || hint.Port > 65535)
+                    return false;
+
+                port = hint.Port;
+                return true;
+            } catch {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 局域网成功启动后写缓存。失败只记 Warn，不影响服务。
+        /// </summary>
+        private static void PersistEarlyBindHint(int port)
+        {
+            try {
+                string file = EarlyBindFilePath;
+                string dir = Path.GetDirectoryName(file);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+
+                string json = JsonConvert.SerializeObject(new EarlyBindHint {
+                    Port = port,
+                    Enabled = true
+                });
+                File.WriteAllText(file, json, new UTF8Encoding(false));
+            } catch (Exception ex) {
+                App.Logger?.Warn($"[lan] 写入早期绑定缓存失败：{ex.Message}");
+            }
+        }
+
+        private static DateTime GetProcessStartTime()
+        {
+            try {
+                return Process.GetCurrentProcess().StartTime;
+            } catch {
+                return DateTime.Now;
+            }
+        }
+
+        #endregion
+
+        #region 预热页
+
+        /// <summary>
+        /// 预热期返回的极简页面：无外部资源、无接口调用，1 秒自动刷新。
+        /// <para>
+        /// 用 200 而不是 503：503 会被浏览器/代理当成错误页缓存，
+        /// 甚至弹出「服务不可用」，而这里只是「还没好，马上就好」。
+        /// </para>
+        /// <para>
+        /// 标记 <c>id='jvedio-warming'</c> 只用于自动化验证区分预热页与正式页，
+        /// 对用户不可见，不要删。
+        /// </para>
+        /// </summary>
+        private const string WarmingPageTemplate = @"<!doctype html>
+<html lang='zh-CN'><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<meta http-equiv='refresh' content='1'>
+<title>Jvedio 正在启动</title>
+<style>
+html,body{height:100%;margin:0}
+body{display:flex;align-items:center;justify-content:center;background:#14161a;color:#e8eaed;
+font:15px/1.7 system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif}
+main{text-align:center;padding:24px}
+h1{font-size:18px;font-weight:600;margin:0 0 8px}
+p{margin:0;color:#9aa0a6}
+b{color:#e8eaed;font-variant-numeric:tabular-nums}
+</style></head>
+<body id='jvedio-warming'><main>
+<h1>服务正在启动</h1>
+<p>已等待 <b>__SECONDS__</b> 秒，就绪后本页会自动刷新</p>
+</main></body></html>";
+
+        /// <summary>
+        /// 预热期响应。只做字符串替换与写 socket，不查库、不走路由。
+        /// </summary>
+        private void ServeWarming(HttpResponse response)
+        {
+            int seconds = (int)(DateTime.Now - _StartedAt).TotalSeconds;
+            if (seconds < 0)
+                seconds = 0;
+            if (seconds > 3600)
+                seconds = 3600;
+
+            string html = WarmingPageTemplate.Replace("__SECONDS__", seconds.ToString());
+            response.WriteText(200, "text/html; charset=utf-8", html);
+        }
+
+        #endregion
 
         private async Task AcceptLoop(CancellationToken token)
         {
@@ -318,7 +558,14 @@ namespace Jvedio.Core.Lan
                         };
                         // CORS 头只在同源时下发（跨域读取一律不给）
                         response.SetRequestOrigin(request);
-                        Route(request, response);
+
+                        // 预热期：所有请求只回「正在启动」页。
+                        // 这里刻意绕开 Route：初始化完成前任何路由都可能摸数据库/配置表，
+                        // 而此刻它们还没就绪。
+                        if (_Warming)
+                            ServeWarming(response);
+                        else
+                            Route(request, response);
 
                         // 处理器一个字都没写：长连接下客户端会一直等响应头，直接关连接最安全
                         if (!response.HeadersWritten) {
