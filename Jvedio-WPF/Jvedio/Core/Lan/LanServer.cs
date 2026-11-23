@@ -156,6 +156,11 @@ namespace Jvedio.Core.Lan
                 IsRunning = true;
                 LastError = null;
 
+                // /stream 传输遥测：HttpProtocol.cs 在 Jvedio.Core（netstandard2.0）里，
+                // 不能引用 App.Logger，这里把日志出口注入进去。
+                // 用 Info 级（Release 下 Logger 级别是 Info，Debug 不落盘）。
+                StreamTelemetry.Sink = LogStreamTelemetry;
+
                 // 只记一条启动日志；BaseUrl 是现算属性，不在这里赋值
                 App.Logger?.Info($"lan server started: {BaseUrl}");
 
@@ -3087,12 +3092,57 @@ namespace Jvedio.Core.Lan
         }
 
         /// <summary>
+        /// /stream 传输遥测的日志出口（Info 级）。
+        /// <para>
+        /// 单独成方法而不是内联 lambda：日志格式里的 <c>[调用者/行号]</c> 会显示这个方法名，
+        /// 便于按方法名定位埋点。
+        /// </para>
+        /// </summary>
+        private static void LogStreamTelemetry(string line)
+        {
+            App.Logger?.Info(line);
+        }
+
+        /// <summary>
+        /// 组装 /stream 的传输遥测上下文：DataID、UA 摘要、是否同源、处理器入口时间戳。
+        /// <para>
+        /// 同源判定复用 <see cref="HttpOrigin.IsSameOrigin"/>（与 CORS 下发、写接口 CSRF 校验
+        /// 同一口径）：优先 Origin，退化到 Referer。两者都没有时记 <c>origin=none</c>——
+        /// curl / 投屏设备 / 播放器直连本来就不发 Origin，这不等于跨站。
+        /// </para>
+        /// </summary>
+        private static StreamRequestInfo BuildStreamTelemetry(HttpRequest request, long dataId)
+        {
+            string userAgent;
+            request.Headers.TryGetValue("User-Agent", out userAgent);
+
+            string origin;
+            bool hasOrigin = request.Headers.TryGetValue("Origin", out origin) && !string.IsNullOrEmpty(origin);
+            if (!hasOrigin)
+                hasOrigin = request.Headers.TryGetValue("Referer", out origin) && !string.IsNullOrEmpty(origin);
+
+            string host;
+            request.Headers.TryGetValue("Host", out host);
+
+            return new StreamRequestInfo {
+                DataId = dataId,
+                UserAgent = userAgent,
+                HasOrigin = hasOrigin,
+                SameOrigin = hasOrigin && HttpOrigin.IsSameOrigin(origin, host),
+                // 入口时间戳：ttfb 从「处理器入口」量到第一块 body 写出
+                StartedTimestamp = Stopwatch.GetTimestamp()
+            };
+        }
+
+        /// <summary>
         /// GET /stream/{dataId}
         /// <para>支持 Range 请求，平板播放器可拖动进度。</para>
         /// </summary>
         private void HandleStream(HttpRequest request, HttpResponse response, string path)
         {
             long dataId = ParseLong(path.Substring("/stream/".Length), 0);
+            // 传输遥测上下文（只影响日志，不改变传输）：其它路由不设置，因此不产生日志
+            response.StreamInfo = BuildStreamTelemetry(request, dataId);
             if (dataId <= 0) {
                 WriteError(response, 400, "invalid dataId");
                 return;

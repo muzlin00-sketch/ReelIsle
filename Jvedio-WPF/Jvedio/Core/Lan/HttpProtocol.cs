@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace Jvedio.Core.Lan
 {
@@ -211,6 +214,22 @@ namespace Jvedio.Core.Lan
         public bool HeadOnly { get; set; }
 
         /// <summary>
+        /// /stream 传输遥测的请求侧上下文。非 null 时 <see cref="WriteFileRange"/> 会为
+        /// 本次响应记一条遥测日志；null 时整套计时/聚合逻辑被跳过。
+        /// <para>
+        /// 只在 <c>LanServer.HandleStream</c> 里赋值——其它路由（JSON、图片、静态页）
+        /// 一律不记，避免日志爆炸。
+        /// </para>
+        /// <para>
+        /// 之所以做成「响应对象上的上下文」而不是给 <see cref="WriteFileRange"/> 加参数：
+        /// 本文件同时被 Jvedio.Core（netstandard2.0）链接编译，不能引用 App.Logger /
+        /// Video 等应用层类型；日志出口由 LanServer 通过 <see cref="StreamTelemetry.Sink"/>
+        /// 注入，这里只留纯数据 + 计时。
+        /// </para>
+        /// </summary>
+        public StreamRequestInfo StreamInfo { get; set; }
+
+        /// <summary>
         /// 服务端要求「写完这条响应就关连接」。
         /// <para>
         /// 由 <c>LanServer.HandleClient</c> 在路由之前设定，来源有三种：客户端
@@ -404,6 +423,12 @@ namespace Jvedio.Core.Lan
         /// </summary>
         public void WriteFileRange(string filePath, string rangeHeader, string contentType)
         {
+            // 传输遥测（只写日志，不参与任何传输决策）：StreamInfo 为 null 时 trace=false，
+            // 所有计时代码被跳过，写出顺序 / 缓冲大小 / 响应头与未接入遥测时完全一致。
+            StreamRequestInfo traceInfo = StreamInfo;
+            bool trace = traceInfo != null;
+            long traceStart = trace ? Stopwatch.GetTimestamp() : 0;
+
             var info = new FileInfo(filePath);
             long fileLength = info.Length;
             long start = 0;
@@ -416,6 +441,9 @@ namespace Jvedio.Core.Lan
             if (TryParseRange(rangeHeader, fileLength, out rangeStart, out rangeEnd, out unsatisfiable)) {
                 if (unsatisfiable) {
                     WriteRangeNotSatisfiable(fileLength);
+                    if (trace)
+                        StreamTelemetry.Record(BuildStreamSample(traceInfo, filePath, 416, false, 0, 0, fileLength,
+                            0, 0, Stopwatch.GetTimestamp() - traceStart, 0, 0, 0, null, false));
                     return;
                 }
                 start = rangeStart;
@@ -426,6 +454,9 @@ namespace Jvedio.Core.Lan
             long length = end - start + 1;
             if (length < 0)
                 length = 0;
+
+            // 200 = 没有 Range 或 Range 非法被忽略：日志里记 range=full
+            bool fullRange = status == 200;
 
             var sb = new StringBuilder();
             sb.Append("HTTP/1.1 ").Append(status).Append(' ').Append(GetStatusText(status)).Append("\r\n");
@@ -452,24 +483,123 @@ namespace Jvedio.Core.Lan
             // HEAD：头已经写完（含正确的 Content-Length），body 一个字节都不发
             if (HeadOnly) {
                 _Stream.Flush();
+                if (trace)
+                    StreamTelemetry.Record(BuildStreamSample(traceInfo, filePath, status, fullRange, start, end,
+                        fileLength, length, 0, Stopwatch.GetTimestamp() - traceStart, 0, 0, 0, null, true));
                 return;
             }
 
-            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
-                fs.Seek(start, SeekOrigin.Begin);
-                byte[] buffer = new byte[256 * 1024];
-                long remaining = length;
+            // 遥测计时：读盘与写 socket 分开累计，才能看出瓶颈在盘还是在网络。
+            // 每块 256KB，Stopwatch.GetTimestamp 的调用开销（~20ns）远小于一次 syscall。
+            long sent = 0;
+            long diskTicks = 0;
+            long sockTicks = 0;
+            long ttfbTicks = 0;
+            string abortReason = null;
+            int phase = 0;      // 0=读盘 1=写 socket 2=flush，用于异常归因
 
-                while (remaining > 0) {
-                    int toRead = (int)Math.Min(buffer.Length, remaining);
-                    int read = fs.Read(buffer, 0, toRead);
-                    if (read <= 0)
-                        break;
-                    _Stream.Write(buffer, 0, read);
-                    remaining -= read;
+            try {
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
+                    fs.Seek(start, SeekOrigin.Begin);
+                    byte[] buffer = new byte[256 * 1024];
+                    long remaining = length;
+
+                    while (remaining > 0) {
+                        int toRead = (int)Math.Min(buffer.Length, remaining);
+                        long t0 = 0;
+                        if (trace) {
+                            phase = 0;
+                            t0 = Stopwatch.GetTimestamp();
+                        }
+                        int read = fs.Read(buffer, 0, toRead);
+                        if (trace)
+                            diskTicks += Stopwatch.GetTimestamp() - t0;
+                        if (read <= 0)
+                            break;
+                        if (trace) {
+                            phase = 1;
+                            t0 = Stopwatch.GetTimestamp();
+                        }
+                        _Stream.Write(buffer, 0, read);
+                        if (trace) {
+                            sockTicks += Stopwatch.GetTimestamp() - t0;
+                            // 首字节时间：处理器入口 → 第一块数据写出（写响应头不计入 body 首字节）
+                            if (sent == 0)
+                                ttfbTicks = Stopwatch.GetTimestamp() - traceInfo.StartedTimestamp;
+                        }
+                        sent += read;
+                        remaining -= read;
+                    }
                 }
+                phase = 2;
+                _Stream.Flush();
+            } catch (Exception ex) when (trace) {
+                // 提前结束（客户端断开时 socket 写抛 IOException / ObjectDisposedException，
+                // 读盘失败也走这里）：记一条带 aborted_at 的日志，然后**原样抛出**。
+                // 异常类型、调用栈、以及 LanServer 现有的 IsClientDisconnect / 记 [E] 逻辑都不变。
+                abortReason = DescribeStreamAbort(ex, phase);
+                StreamTelemetry.Record(BuildStreamSample(traceInfo, filePath, status, fullRange, start, end,
+                    fileLength, length, sent, Stopwatch.GetTimestamp() - traceStart,
+                    diskTicks, sockTicks, ttfbTicks, abortReason, false));
+                throw;
             }
-            _Stream.Flush();
+
+            if (!trace)
+                return;
+
+            // 没有异常但发少了：文件在传输过程中被截断 / 读到 EOF
+            if (sent < length)
+                abortReason = "file-eof";
+
+            StreamTelemetry.Record(BuildStreamSample(traceInfo, filePath, status, fullRange, start, end,
+                fileLength, length, sent, Stopwatch.GetTimestamp() - traceStart,
+                diskTicks, sockTicks, ttfbTicks, abortReason, false));
+        }
+
+        /// <summary>
+        /// 组装一条传输遥测样本（纯数据，格式化在 <see cref="StreamTelemetry"/> 里做）。
+        /// </summary>
+        private static StreamSample BuildStreamSample(StreamRequestInfo info, string filePath, int status,
+            bool fullRange, long start, long end, long fileLength, long planned, long sent,
+            long elapsedTicks, long diskTicks, long sockTicks, long ttfbTicks, string abortReason, bool headOnly)
+        {
+            return new StreamSample {
+                DataId = info.DataId,
+                FileName = Path.GetFileName(filePath),
+                Status = status,
+                FullRange = fullRange,
+                Start = start,
+                End = end,
+                Total = fileLength,
+                Planned = planned,
+                Sent = sent,
+                ElapsedTicks = elapsedTicks,
+                DiskTicks = diskTicks,
+                SockTicks = sockTicks,
+                TtfbTicks = ttfbTicks,
+                Abort = abortReason,
+                HeadOnly = headOnly,
+                UserAgent = info.UserAgent,
+                HasOrigin = info.HasOrigin,
+                SameOrigin = info.SameOrigin,
+                BucketTime = DateTime.Now
+            };
+        }
+
+        /// <summary>
+        /// 给提前结束分类：写 socket 失败才算「客户端断开」，读盘失败照实记 read-error。
+        /// </summary>
+        private static string DescribeStreamAbort(Exception ex, int phase)
+        {
+            string cause = phase == 1 ? "client-closed" : (phase == 2 ? "flush-failed" : "read-error");
+            string type = ex.GetType().Name;
+            var sb = new StringBuilder(48);
+            sb.Append(cause).Append('(').Append(type);
+            string msg = ex.Message;
+            if (!string.IsNullOrEmpty(msg))
+                sb.Append(": ").Append(StreamTelemetry.Sanitize(msg, 40));
+            sb.Append(')');
+            return sb.ToString();
         }
 
         private void WriteRangeNotSatisfiable(long fileLength)
@@ -642,6 +772,362 @@ namespace Jvedio.Core.Lan
             if (a.Length == 0 || b.Length == 0)
                 return false;
             return string.Equals(a, b, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// /stream 传输遥测的请求侧上下文。
+    /// <para>
+    /// 只承载「LanServer 知道、HttpResponse 不知道」的信息：DataID、User-Agent、
+    /// 是否同源，以及进入处理器的时间戳。由 <c>LanServer.HandleStream</c> 在调用
+    /// <see cref="HttpResponse.WriteFileRange"/> 前赋给 <see cref="HttpResponse.StreamInfo"/>。
+    /// </para>
+    /// </summary>
+    public class StreamRequestInfo
+    {
+        /// <summary>影片 DataID；&lt;=0 时日志退化为用文件名（不记完整盘符路径）。</summary>
+        public long DataId { get; set; }
+
+        /// <summary>User-Agent 原文；写日志前会清洗并截断到 60 字符。</summary>
+        public string UserAgent { get; set; }
+
+        /// <summary>请求是否带 Origin / Referer（带了才参与同源判定）。</summary>
+        public bool HasOrigin { get; set; }
+
+        /// <summary>Origin / Referer 与 Host 同源。</summary>
+        public bool SameOrigin { get; set; }
+
+        /// <summary>处理器入口的 <see cref="Stopwatch"/> 时间戳，用于 ttfb（不含 HTTP 头解析）。</summary>
+        public long StartedTimestamp { get; set; }
+    }
+
+    /// <summary>
+    /// 一次 /stream 响应的传输遥测样本（纯数据；格式化在 <see cref="StreamTelemetry"/> 里做）。
+    /// </summary>
+    internal sealed class StreamSample
+    {
+        public long DataId;
+        public string FileName;
+        public int Status;
+        /// <summary>true = 200 整片（无 Range 或 Range 非法被忽略）。</summary>
+        public bool FullRange;
+        public long Start;
+        public long End;
+        public long Total;
+        /// <summary>本次计划发送的字节数（= Content-Length）。</summary>
+        public long Planned;
+        /// <summary>实际写进 socket 的字节数。</summary>
+        public long Sent;
+        public long ElapsedTicks;
+        public long DiskTicks;
+        public long SockTicks;
+        public long TtfbTicks;
+        /// <summary>提前结束的原因；null 表示正常写完。</summary>
+        public string Abort;
+        public bool HeadOnly;
+        public string UserAgent;
+        public bool HasOrigin;
+        public bool SameOrigin;
+        public DateTime BucketTime;
+    }
+
+    /// <summary>
+    /// /stream 传输遥测：只写日志，不参与任何传输决策。
+    /// <para>
+    /// 目的：在真实使用中区分「服务端没供上」与「手机端没解出来」。每条日志带
+    /// 实际发出字节、总耗时、折算吞吐、首字节时间，以及**分开累计的读盘与写 socket 耗时**，
+    /// 这样瓶颈在盘还是在网络一眼可见；提前结束记 <c>aborted_at=已发/计划</c> 与原因。
+    /// </para>
+    /// <para>
+    /// 采样策略：一次 /stream 响应一条（含 HEAD / 416）。计划长度小于 512KB 的响应
+    /// （浏览器预探会发大量 1 字节 Range）不逐条记，按「同一 DataID + 同一秒」聚合，
+    /// 每秒最多一条，字段为请求数 / 总字节 / 总耗时 / 最大 ttfb。聚合由 1 秒定时器
+    /// 落盘，桶空即停表，不在空闲时长期占线程。
+    /// </para>
+    /// <para>
+    /// 本类在 Jvedio.Core（netstandard2.0）里，不能引用 App.Logger：日志出口由应用层
+    /// <c>LanServer.Start</c> 注入 <see cref="Sink"/>（Info 级，Release 下 Debug 不落盘）。
+    /// </para>
+    /// </summary>
+    public static class StreamTelemetry
+    {
+        /// <summary>
+        /// 日志出口。未注入（null）时整条遥测静默——Core 库单独使用时不会写任何东西。
+        /// </summary>
+        public static Action<string> Sink;
+
+        /// <summary>
+        /// 计划长度小于该值的响应按秒聚合。512KB 的依据：正常播放器一次 Range 至少
+        /// 几百 KB 到几 MB（256KB 缓冲 × 数块），而预探 / moov 探测是 1 字节到几 KB；
+        /// 512KB 能把「预探噪音」和「真实传输」干净分开。
+        /// </summary>
+        internal const int AggregateBelowBytes = 512 * 1024;
+
+        /// <summary>UA 截断长度。</summary>
+        private const int UserAgentMaxLength = 60;
+
+        /// <summary>聚合落盘周期（毫秒）。</summary>
+        private const int FlushIntervalMs = 1000;
+
+        private const string Prefix = "[stream] ";
+
+        private static readonly object Gate = new object();
+
+        private static readonly Dictionary<string, Aggregate> Pending =
+            new Dictionary<string, Aggregate>(StringComparer.Ordinal);
+
+        private static Timer _flushTimer;
+
+        internal static void Record(StreamSample sample)
+        {
+            Action<string> sink = Sink;
+            if (sink == null || sample == null)
+                return;
+
+            try {
+                if (ShouldAggregate(sample)) {
+                    Enqueue(sample);
+                    return;
+                }
+                Emit(FormatSample(sample), sink);
+            } catch {
+                // 遥测绝不能影响播放：日志路径上的任何异常都吞掉
+            }
+        }
+
+        private static bool ShouldAggregate(StreamSample sample)
+        {
+            if (sample.HeadOnly)
+                return false;       // HEAD 每个文件只要一次，逐条更有用
+            if (sample.Status == 416)
+                return false;       // 范围非法：要看到具体怎么错的
+            return sample.Planned < AggregateBelowBytes;
+        }
+
+        private static void Enqueue(StreamSample sample)
+        {
+            long second = sample.BucketTime.Ticks / TimeSpan.TicksPerSecond;
+            string key = sample.DataId.ToString(CultureInfo.InvariantCulture)
+                + '@' + second.ToString(CultureInfo.InvariantCulture);
+
+            lock (Gate) {
+                Aggregate agg;
+                if (!Pending.TryGetValue(key, out agg)) {
+                    agg = new Aggregate {
+                        DataId = sample.DataId,
+                        Time = sample.BucketTime,
+                        Second = second,
+                        Origin = DescribeOrigin(sample)
+                    };
+                    Pending[key] = agg;
+                    EnsureTimerLocked();
+                }
+                agg.Count++;
+                agg.Bytes += sample.Sent;
+                agg.Ms += TicksToMs(sample.ElapsedTicks);
+                double ttfb = TicksToMs(sample.TtfbTicks);
+                if (ttfb > agg.MaxTtfbMs)
+                    agg.MaxTtfbMs = ttfb;
+                if (sample.Abort != null)
+                    agg.Aborts++;
+                agg.UserAgent = sample.UserAgent;
+            }
+        }
+
+        private static void EnsureTimerLocked()
+        {
+            if (_flushTimer != null)
+                return;
+            _flushTimer = new Timer(_ => FlushTick(), null, FlushIntervalMs, FlushIntervalMs);
+        }
+
+        private static void StopTimerLocked()
+        {
+            if (_flushTimer == null)
+                return;
+            _flushTimer.Dispose();
+            _flushTimer = null;
+        }
+
+        /// <summary>
+        /// 把「已结束的那一秒」的桶全部落盘。当前秒的桶再等下一次 tick，保证
+        /// 同一秒只出一条、且不会把还在写入的桶提前截断。
+        /// </summary>
+        private static void FlushTick()
+        {
+            try {
+                List<string> lines = null;
+                Action<string> sink = Sink;
+
+                lock (Gate) {
+                    if (Pending.Count == 0) {
+                        StopTimerLocked();
+                        return;
+                    }
+
+                    long nowSecond = DateTime.Now.Ticks / TimeSpan.TicksPerSecond;
+                    List<string> expiredKeys = null;
+                    foreach (KeyValuePair<string, Aggregate> pair in Pending) {
+                        if (pair.Value.Second < nowSecond) {
+                            if (expiredKeys == null)
+                                expiredKeys = new List<string>();
+                            expiredKeys.Add(pair.Key);
+                        }
+                    }
+                    if (expiredKeys == null)
+                        return;     // 全是当前秒的桶，下一拍再看
+
+                    lines = new List<string>(expiredKeys.Count);
+                    foreach (string key in expiredKeys) {
+                        lines.Add(FormatAggregate(Pending[key]));
+                        Pending.Remove(key);
+                    }
+                    if (Pending.Count == 0)
+                        StopTimerLocked();
+                }
+
+                if (sink == null || lines == null)
+                    return;
+                foreach (string line in lines)
+                    Emit(line, sink);
+            } catch {
+                // 定时器回调里抛异常会终结进程，这里必须兜住
+            }
+        }
+
+        private static void Emit(string line, Action<string> sink)
+        {
+            if (line == null || sink == null)
+                return;
+            try {
+                sink(line);
+            } catch {
+                // 日志器自身的失败不影响传输
+            }
+        }
+
+        private static string FormatSample(StreamSample s)
+        {
+            var sb = new StringBuilder(224);
+            sb.Append(Prefix);
+            sb.Append("id=");
+            if (s.DataId > 0)
+                sb.Append(s.DataId.ToString(CultureInfo.InvariantCulture));
+            else
+                sb.Append("file:").Append(Sanitize(s.FileName, 64));
+
+            sb.Append(" range=").Append(DescribeRange(s));
+            sb.Append(" status=").Append(s.Status.ToString(CultureInfo.InvariantCulture));
+            sb.Append(" sent=").Append(s.Sent.ToString(CultureInfo.InvariantCulture));
+            sb.Append(" of=").Append(s.Planned.ToString(CultureInfo.InvariantCulture));
+
+            double ms = TicksToMs(s.ElapsedTicks);
+            sb.Append(" ms=").Append(OneDecimal(ms));
+            sb.Append(" thr=").Append(OneDecimal(ThroughputMBps(s.Sent, ms))).Append("MB/s");
+            sb.Append(" disk=").Append(OneDecimal(TicksToMs(s.DiskTicks))).Append("ms");
+            sb.Append(" sock=").Append(OneDecimal(TicksToMs(s.SockTicks))).Append("ms");
+            sb.Append(" ttfb=").Append(OneDecimal(TicksToMs(s.TtfbTicks))).Append("ms");
+            sb.Append(" ua=\"").Append(Sanitize(s.UserAgent, UserAgentMaxLength)).Append('"');
+            sb.Append(" origin=").Append(DescribeOrigin(s));
+            sb.Append(" head=").Append(s.HeadOnly ? "1" : "0");
+
+            if (s.Abort == null) {
+                sb.Append(" aborted=");
+            } else {
+                sb.Append(" aborted_at=").Append(s.Sent.ToString(CultureInfo.InvariantCulture))
+                  .Append('/').Append(s.Planned.ToString(CultureInfo.InvariantCulture))
+                  .Append(" reason=").Append(s.Abort);
+            }
+            return sb.ToString();
+        }
+
+        private static string FormatAggregate(Aggregate a)
+        {
+            var sb = new StringBuilder(192);
+            sb.Append(Prefix).Append("agg=1 id=").Append(a.DataId.ToString(CultureInfo.InvariantCulture));
+            sb.Append(" sec=").Append(a.Time.ToString("HH:mm:ss", CultureInfo.InvariantCulture));
+            sb.Append(" n=").Append(a.Count.ToString(CultureInfo.InvariantCulture));
+            sb.Append(" sent=").Append(a.Bytes.ToString(CultureInfo.InvariantCulture));
+            sb.Append(" ms=").Append(OneDecimal(a.Ms));
+            sb.Append(" thr=").Append(OneDecimal(ThroughputMBps(a.Bytes, a.Ms))).Append("MB/s");
+            sb.Append(" max_ttfb=").Append(OneDecimal(a.MaxTtfbMs)).Append("ms");
+            sb.Append(" ua=\"").Append(Sanitize(a.UserAgent, UserAgentMaxLength)).Append('"');
+            sb.Append(" origin=").Append(a.Origin);
+            sb.Append(" aborted=").Append(a.Aborts.ToString(CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
+
+        private static string DescribeRange(StreamSample s)
+        {
+            if (s.Status == 416)
+                return "416";
+            if (s.FullRange)
+                return "full";
+            return s.Start.ToString(CultureInfo.InvariantCulture) + "-"
+                + s.End.ToString(CultureInfo.InvariantCulture) + "/"
+                + s.Total.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static string DescribeOrigin(StreamSample s)
+        {
+            if (!s.HasOrigin)
+                return "none";      // curl / 播放器直连不发 Origin，不等于跨站
+            return s.SameOrigin ? "same" : "cross";
+        }
+
+        /// <summary>
+        /// 单行化：换行 / 制表 / 控制字符换成空格，双引号换成单引号（避免 ua="..." 配对被破坏），
+        /// 并截断到 <paramref name="maxLength"/>。日志必须一行一条，好 grep。
+        /// </summary>
+        internal static string Sanitize(string value, int maxLength)
+        {
+            if (string.IsNullOrEmpty(value))
+                return string.Empty;
+
+            var sb = new StringBuilder(Math.Min(value.Length, maxLength));
+            foreach (char c in value) {
+                if (sb.Length >= maxLength)
+                    break;
+                if (c == '\r' || c == '\n' || c == '\t' || c < ' ')
+                    sb.Append(' ');
+                else if (c == '"')
+                    sb.Append('\'');
+                else
+                    sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        private static double TicksToMs(long ticks)
+        {
+            return ticks * 1000.0 / Stopwatch.Frequency;
+        }
+
+        /// <summary>按 1MB = 1024×1024 字节折算（与「MB/s」在局域网语境里的习惯口径一致）。</summary>
+        private static double ThroughputMBps(long bytes, double ms)
+        {
+            if (ms <= 0)
+                return 0;
+            return bytes / 1048576.0 / (ms / 1000.0);
+        }
+
+        private static string OneDecimal(double value)
+        {
+            return value.ToString("0.0", CultureInfo.InvariantCulture);
+        }
+
+        private sealed class Aggregate
+        {
+            public long DataId;
+            public DateTime Time;
+            public long Second;
+            public int Count;
+            public long Bytes;
+            public double Ms;
+            public double MaxTtfbMs;
+            public int Aborts;
+            public string UserAgent;
+            public string Origin;
         }
     }
 }
