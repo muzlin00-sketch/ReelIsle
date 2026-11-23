@@ -41,6 +41,20 @@ namespace Jvedio.Core.Lan
         /// </summary>
         public string Body { get; set; } = string.Empty;
 
+        /// <summary>
+        /// 请求体是否已按 <c>Content-Length</c> 完整读走。
+        /// <para>
+        /// HTTP/1.1 长连接下这是**框架正确性**的开关：没读干净的 body 会留在 socket 里，
+        /// 被下一个请求当成请求行来解析，表现为「复用到第二个请求就乱码/400」。
+        /// 出现无法定位边界的情况（body 超过上限未读、<c>Transfer-Encoding: chunked</c>
+        /// 这类不支持的写法、客户端半途断开）时置 false，服务端在本次响应后关连接。
+        /// </para>
+        /// </summary>
+        public bool BodyDrained { get; set; } = true;
+
+        /// <summary>请求体读取上限（登录口令、表单参数远小于这个量）。</summary>
+        private const int MaxRequestBodyBytes = 64 * 1024;
+
         /// <summary>客户端地址（IP:端口），由服务端在解析后填入。</summary>
         public string RemoteEndPoint { get; set; }
 
@@ -50,7 +64,10 @@ namespace Jvedio.Core.Lan
         /// <returns>解析失败（连接断开/格式非法）时返回 null</returns>
         public static HttpRequest Parse(Stream stream)
         {
-            // 逐字节读取直到 \r\n\r\n，避免 BufferedReader 越过请求边界
+            // 逐字节读取直到 \r\n\r\n，避免 BufferedReader 越过请求边界。
+            // 长连接（同一 socket 上连续处理多个请求）完全依赖这个性质：
+            // 头读完后流的位置必须正好停在 body 的第一个字节，body 再由 Content-Length
+            // 精确取走，这样下一个请求才从它自己的请求行开始。
             var headerBytes = new List<byte>(1024);
             int state = 0;
             while (state < 4) {
@@ -111,19 +128,35 @@ namespace Jvedio.Core.Lan
             // 读请求体。只在声明了 Content-Length 时读，
             // 且限制 64KB——登录口令、表单参数远小于这个量，
             // 限制大小可以防止有人用超大 body 占内存。
+            //
+            // 长连接下这里必须保证「body 从流里被完整取走」，否则残留字节会被
+            // 下一个请求当成请求行（见 BodyDrained 的说明）。三种读不干净的情况
+            // 一律标 false，让服务端在本次响应后关连接，而不是冒险复用：
+            //   1) 声明长度超过上限（不读，只关连接）
+            //   2) Content-Length 不是合法数字（边界未知）
+            //   3) 传输中途客户端断开（连接已经废了）
             string lenHeader;
+            if (req.Headers.TryGetValue("Transfer-Encoding", out lenHeader)
+                && !string.IsNullOrEmpty(lenHeader)) {
+                // 不支持分块请求体解码，边界定位不了；也不去猜，直接标记用完即关
+                req.BodyDrained = false;
+            }
+
             if (req.Headers.TryGetValue("Content-Length", out lenHeader)) {
                 int contentLength;
-                if (int.TryParse(lenHeader, out contentLength) && contentLength > 0) {
-                    if (contentLength > 64 * 1024)
-                        contentLength = 64 * 1024;
-
+                if (!int.TryParse(lenHeader, out contentLength)) {
+                    req.BodyDrained = false;        // 头非法 → body 边界未知
+                } else if (contentLength > MaxRequestBodyBytes) {
+                    req.BodyDrained = false;        // 超限：不读，响应后关连接
+                } else if (contentLength > 0) {
                     byte[] buf = new byte[contentLength];
                     int read = 0;
                     while (read < contentLength) {
                         int n = stream.Read(buf, read, contentLength - read);
-                        if (n <= 0)
-                            break;          // 客户端提前断开
+                        if (n <= 0) {
+                            req.BodyDrained = false;   // 客户端提前断开
+                            break;
+                        }
                         read += n;
                     }
                     if (read > 0)
@@ -176,6 +209,54 @@ namespace Jvedio.Core.Lan
         /// </para>
         /// </summary>
         public bool HeadOnly { get; set; }
+
+        /// <summary>
+        /// 服务端要求「写完这条响应就关连接」。
+        /// <para>
+        /// 由 <c>LanServer.HandleClient</c> 在路由之前设定，来源有三种：客户端
+        /// <c>Connection: close</c>、请求体没读干净（边界未知）、达到单连接请求上限。
+        /// 提前设定而不是事后补，是为了让**响应头本身**就是诚实的——
+        /// 客户端看到 <c>Connection: close</c> 才不会在下一条请求上白等一个超时。
+        /// </para>
+        /// <para>
+        /// 默认 false：HTTP/1.1 默认持久连接，响应写 <c>Connection: keep-alive</c>。
+        /// </para>
+        /// </summary>
+        public bool ConnectionCloseRequested { get; set; }
+
+        /// <summary>
+        /// 响应头是否已经写出。
+        /// <para>
+        /// 用于兜住「处理器一个字都没写就返回」的异常路径：长连接下这种情况客户端会
+        /// 一直等响应头，服务端却以为请求处理完了，于是两边互相干等。
+        /// </para>
+        /// </summary>
+        public bool HeadersWritten { get; private set; }
+
+        /// <summary>
+        /// 本响应写完之后，这条 TCP 连接还能不能继续承载下一个请求。
+        /// <para>
+        /// 在写响应头时定稿（见 <see cref="ResolveConnectionHeader"/>）：错误响应一律为 false，
+        /// 正常 200/206 在客户端没要求关闭时为 true。服务端循环据此决定是否退出。
+        /// </para>
+        /// </summary>
+        public bool KeepAlive { get; private set; } = true;
+
+        /// <summary>
+        /// 决定本次响应的 <c>Connection</c> 头取值，同时把结论记到 <see cref="KeepAlive"/>。
+        /// <para>
+        /// 保守取舍：**任何错误响应（4xx/5xx）都关连接**。
+        /// 错误路径上 body 长度最容易和状态码对不上（异常发生在写头之后、或者处理器
+        /// 中途失败），客户端会卡在「等一个永远不来的 body」上；直接关连接让客户端
+        /// 立刻知道这条完了。这样风险面只剩正常 200/206 响应。
+        /// </para>
+        /// </summary>
+        private string ResolveConnectionHeader(int status)
+        {
+            bool keep = !ConnectionCloseRequested && status < 400;
+            KeepAlive = keep;
+            return keep ? "keep-alive" : "close";
+        }
 
         /// <summary>
         /// 同源时要下发的 <c>Access-Control-Allow-Origin</c> 值；null / 空表示不下发。
@@ -265,6 +346,8 @@ namespace Jvedio.Core.Lan
             sb.Append("HTTP/1.1 ").Append(status).Append(' ').Append(GetStatusText(status)).Append("\r\n");
             sb.Append("Content-Type: text/plain; charset=utf-8\r\n");
             sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
+            // 兜底错误响应永远关连接：这是「错误一律关连接」保守取舍的最后一道
+            // （异常处理里原响应对象已经不可用，无法判断前面写到了哪里）
             sb.Append("Connection: close\r\n\r\n");
 
             byte[] head = Encoding.ASCII.GetBytes(sb.ToString());
@@ -299,11 +382,13 @@ namespace Jvedio.Core.Lan
                 sb.Append("Access-Control-Allow-Origin: ").Append(_AllowOrigin).Append("\r\n");
             sb.Append("Cache-Control: ").Append(
                 string.IsNullOrEmpty(cacheControl) ? "no-store, must-revalidate" : cacheControl).Append("\r\n");
-            sb.Append("Connection: close\r\n");
+            // 持久连接：正常响应 keep-alive，错误响应/客户端要求关闭时写 close（见 ResolveConnectionHeader）
+            sb.Append("Connection: ").Append(ResolveConnectionHeader(status)).Append("\r\n");
             sb.Append("\r\n");
 
             byte[] head = Encoding.ASCII.GetBytes(sb.ToString());
             _Stream.Write(head, 0, head.Length);
+            HeadersWritten = true;
         }
 
         /// <summary>
@@ -354,11 +439,15 @@ namespace Jvedio.Core.Lan
             // 仅同源下发（见 SetRequestOrigin）；投屏设备不看这个头，收窄不影响投屏
             if (!string.IsNullOrEmpty(_AllowOrigin))
                 sb.Append("Access-Control-Allow-Origin: ").Append(_AllowOrigin).Append("\r\n");
-            sb.Append("Connection: close\r\n");
+            // 持久连接：200/206 走 keep-alive，客户端要求关闭或（理论上不可能出现的）
+            // 错误状态才写 close。播放器拖进度条时会在同一条连接上连发多个 Range，
+            // 每次重连都要在 Wi-Fi 上重走一遍握手，累积成可感知的停顿。
+            sb.Append("Connection: ").Append(ResolveConnectionHeader(status)).Append("\r\n");
             sb.Append("\r\n");
 
             byte[] head = Encoding.ASCII.GetBytes(sb.ToString());
             _Stream.Write(head, 0, head.Length);
+            HeadersWritten = true;
 
             // HEAD：头已经写完（含正确的 Content-Length），body 一个字节都不发
             if (HeadOnly) {
@@ -389,10 +478,13 @@ namespace Jvedio.Core.Lan
             sb416.Append("HTTP/1.1 416 Range Not Satisfiable\r\n");
             sb416.Append("Content-Range: bytes */").Append(fileLength).Append("\r\n");
             sb416.Append("Content-Length: 0\r\n");
+            // 416 属错误响应，同样走「错误一律关连接」的保守取舍（见 ResolveConnectionHeader）
+            KeepAlive = false;
             sb416.Append("Connection: close\r\n\r\n");
             byte[] b416 = Encoding.ASCII.GetBytes(sb416.ToString());
             _Stream.Write(b416, 0, b416.Length);
             _Stream.Flush();
+            HeadersWritten = true;
         }
 
         /// <summary>

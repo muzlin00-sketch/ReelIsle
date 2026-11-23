@@ -237,33 +237,94 @@ namespace Jvedio.Core.Lan
         /// <summary>accept 连续失败多少次后放弃（避免死循环，同时容忍瞬时错误）。</summary>
         private const int MaxAcceptFailures = 10;
 
+        /// <summary>
+        /// 单条连接最多处理多少个请求：达到上限就发 <c>Connection: close</c> 并关闭。
+        /// <para>
+        /// 长连接若允许无限复用，一个客户端就能长期占住服务端连接；
+        /// 200 次足够覆盖一次播放（起播 + 若干次 seek + 补块通常几十次），
+        /// 又不会让复用累积成资源泄漏。
+        /// </para>
+        /// </summary>
+        private const int MaxRequestsPerConnection = 200;
+
+        /// <summary>
+        /// 长连接空闲超时（毫秒）：连接上没有新请求时最多等这么久，超时即关。
+        /// <para>
+        /// 20 秒是视频场景的下限——播放中浏览器可能停几十秒才发下一个 Range，
+        /// 太短会把正常播放的连接白白断掉，反而制造卡顿；太长则空闲连接一直占着线程。
+        /// </para>
+        /// </summary>
+        private const int KeepAliveIdleTimeoutMs = 20000;
+
         private void HandleClient(TcpClient client)
         {
+            // 声明在 try 之外：异常处理要知道「响应是否已经开始写」
+            HttpResponse response = null;
+
             try {
-                client.ReceiveTimeout = 30000;
+                // 流式传输必须关 Nagle：Nagle 会把小片攒着等前一个 ACK 才发，
+                // 视频输出是「大块数据 + 频繁小块」混合，攒包只会让起播 / seek 多等一个 RTT。
+                client.NoDelay = true;
+
+                // ReceiveTimeout 顺便充当长连接的空闲超时（见 KeepAliveIdleTimeoutMs）：
+                // 空闲时阻塞在「等下一条请求的第一字节」上，超时抛 IOException 走关闭路径。
+                client.ReceiveTimeout = KeepAliveIdleTimeoutMs;
                 client.SendTimeout = 300000;
 
                 using (client)
                 using (var stream = client.GetStream()) {
-                    HttpRequest request = HttpRequest.Parse(stream);
-                    if (request == null)
-                        return;
+                    int served = 0;
 
-                    // 记录来源 IP：登录失败限速按 IP 统计
-                    try {
-                        request.RemoteEndPoint = client.Client.RemoteEndPoint?.ToString();
-                    } catch {
-                        request.RemoteEndPoint = null;
+                    // 一条 TCP 连接上循环处理多个请求（HTTP/1.1 持久连接）。
+                    // 只在真正结束时关连接——using 在循环外，不会每响应一次就关一次。
+                    //
+                    // 循环退出条件只有这四个：
+                    //   1) 客户端关闭连接 → Parse 读到 EOF 返回 null
+                    //   2) 空闲超时 → ReceiveTimeout 到期，读操作抛 IOException
+                    //   3) 达到单连接请求上限 MaxRequestsPerConnection
+                    //   4) 出错，或本次响应要求关连接（客户端 Connection: close、
+                    //      4xx/5xx 错误响应、请求体边界未知）
+                    while (true) {
+                        HttpRequest request = HttpRequest.Parse(stream);
+                        if (request == null)
+                            break;                          // 条件 1
+
+                        served++;
+
+                        // 记录来源 IP：登录失败限速按 IP 统计
+                        try {
+                            request.RemoteEndPoint = client.Client.RemoteEndPoint?.ToString();
+                        } catch {
+                            request.RemoteEndPoint = null;
+                        }
+
+                        // 「这条响应之后必须关连接」的三种来源先合并，再交给响应对象：
+                        // 这样最后一个响应头里能诚实地写 Connection: close，
+                        // 客户端不会在下一条请求上白等一个超时。
+                        bool closeAfterResponse = WantsConnectionClose(request)   // 条件 4（客户端要求）
+                            || !request.BodyDrained                              // body 残留会污染下一个请求
+                            || served >= MaxRequestsPerConnection;               // 条件 3
+
+                        response = new HttpResponse(stream) {
+                            // HEAD 只写头：路由放行了 HEAD，但处理器不按方法分支，
+                            // 以前 curl -I /stream/4546 会把整部片写进 socket。
+                            HeadOnly = IsHeadMethod(request.Method),
+                            ConnectionCloseRequested = closeAfterResponse
+                        };
+                        // CORS 头只在同源时下发（跨域读取一律不给）
+                        response.SetRequestOrigin(request);
+                        Route(request, response);
+
+                        // 处理器一个字都没写：长连接下客户端会一直等响应头，直接关连接最安全
+                        if (!response.HeadersWritten) {
+                            App.Logger?.Warn(
+                                $"LAN 请求未写出任何响应，关闭连接：{request.Method} {request.Path}");
+                            break;                              // 条件 4（异常路径）
+                        }
+
+                        if (!response.KeepAlive)
+                            break;                              // 条件 4（错误响应 / 客户端要求关闭）
                     }
-
-                    var response = new HttpResponse(stream) {
-                        // HEAD 只写头：路由放行了 HEAD，但处理器不按方法分支，
-                        // 以前 curl -I /stream/4546 会把整部片写进 socket。
-                        HeadOnly = IsHeadMethod(request.Method)
-                    };
-                    // CORS 头只在同源时下发（跨域读取一律不给）
-                    response.SetRequestOrigin(request);
-                    Route(request, response);
                 }
             } catch (Exception ex) {
                 // 客户端中断（如播放器 seek 后断开）属正常，但其他异常必须记录，
@@ -272,6 +333,12 @@ namespace Jvedio.Core.Lan
                     return;
                 }
                 App.Logger?.Error($"LAN 请求处理失败 [{client?.Client?.RemoteEndPoint}]: {ex}");
+
+                // 响应头已经写出去了就不要再补一个 500：它会被插到 body 中间，
+                // 客户端收到的是一堆乱码。直接关连接，让客户端知道这条废了。
+                if (response != null && response.HeadersWritten)
+                    return;
+
                 try {
                     using (var s = client.GetStream()) {
                         HttpResponse.WriteErrorTo(s, 500, ex.Message);
@@ -280,6 +347,39 @@ namespace Jvedio.Core.Lan
                     // 连错误响应都发不出去，只能放弃
                 }
             }
+        }
+
+        /// <summary>
+        /// 客户端是否要求本次响应后关闭连接。
+        /// <para>
+        /// HTTP/1.1 默认持久，只有显式 <c>Connection: close</c> 才关；
+        /// HTTP/1.0 默认关闭，只有显式 <c>Connection: keep-alive</c> 才复用。
+        /// 头值可能是逗号分隔的列表（<c>keep-alive, close</c>），按 token 判而不是整串比对。
+        /// </para>
+        /// </summary>
+        private static bool WantsConnectionClose(HttpRequest request)
+        {
+            string raw;
+            request.Headers.TryGetValue("Connection", out raw);
+
+            bool close = false;
+            bool keepAlive = false;
+
+            if (!string.IsNullOrEmpty(raw)) {
+                foreach (string part in raw.Split(',')) {
+                    string token = part.Trim();
+                    if (string.Equals(token, "close", StringComparison.OrdinalIgnoreCase))
+                        close = true;
+                    else if (string.Equals(token, "keep-alive", StringComparison.OrdinalIgnoreCase))
+                        keepAlive = true;
+                }
+            }
+
+            if (close)
+                return true;
+
+            bool isHttp10 = string.Equals(request.Version, "HTTP/1.0", StringComparison.OrdinalIgnoreCase);
+            return isHttp10 && !keepAlive;
         }
 
         /// <summary>
