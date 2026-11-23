@@ -185,13 +185,20 @@ namespace Jvedio
         /// <summary>扫描时一律跳过的系统垃圾文件名（按文件名全等、忽略大小写比较）。</summary>
         private static readonly string[] JUNK_FILE_NAMES = { "Thumbs.db", ".DS_Store", "desktop.ini" };
 
-        /// <summary>扫描时一律跳过的系统目录名（路径中任一级命中即跳过，含子目录）。</summary>
-        private static readonly string[] JUNK_DIRECTORIES = { ".Trashes", "$RECYCLE.BIN" };
+        /// <summary>
+        /// 扫描时一律跳过的系统目录名（路径中任一级命中即跳过，含子目录）。
+        /// <para>
+        /// 这里只保留<b>不以 <c>.</c> 开头</b>的目录名。原数组里的 <c>.Trashes</c>（macOS 废纸篓）
+        /// 已被 <see cref="IsSystemJunk"/> 的「点号目录」通用规则覆盖，故移除：留着是一条永远命中
+        /// 不到第二遍的死配置，还会让人误以为其他点号目录需要逐个登记。
+        /// </para>
+        /// </summary>
+        private static readonly string[] JUNK_DIRECTORIES = { "$RECYCLE.BIN" };
 
         private static readonly char[] PATH_SEPARATORS = { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
 
         /// <summary>
-        /// 判断路径是否属于「系统垃圾 / AppleDouble 资源叉」，扫描枚举与解析时一律不导入。
+        /// 判断路径是否属于「系统垃圾 / AppleDouble 资源叉 / 点号目录」，扫描枚举与解析时一律不导入。
         /// <para>
         /// 为什么必须过滤：macOS 在非 HFS 磁盘上会为每个文件生成 <c>._原名</c> 的 AppleDouble 文件
         /// 保存资源叉，在 Windows 上它看起来就是同名的 <c>.mp4</c>，只是前缀多了 <c>._</c>，
@@ -202,6 +209,26 @@ namespace Jvedio
         /// <para>
         /// 只按<b>文件名前缀</b> <c>._</c> 判断，不能用 <c>Contains("._")</c>：
         /// <c>abc._mkv</c>、<c>某某._ver2.mp4</c> 这类正常文件名中间也可能出现 <c>._</c>。
+        /// </para>
+        /// <para>
+        /// <b>点号目录规则（路径中任何一级目录以 <c>.</c> 开头 → 整条跳过）</b>：
+        /// 媒体目录里出现点号目录基本只有两类来源——系统回收站（macOS 的 <c>.Trashes</c>、
+        /// <c>.fseventsd</c>、<c>.Spotlight-V100</c>、<c>.TemporaryItems</c>）与外部工具的
+        /// 临时 / 回收目录（如封装工具写的 <c>.remux-trash</c>，7 天后才清理）。这两类都不该入库：
+        /// 它们里面往往是同一部片的旧封装（<c>.ts</c> / 中间件），一旦被扫进来就会作为「路径变了的同一部片」
+        /// 重新入库或改写在库记录的 <c>Path</c>，而库里的 <c>Path</c> 已经指向新 <c>.mp4</c>。
+        /// </para>
+        /// <para>
+        /// 之所以用「以 <c>.</c> 开头」这条通用规则而不是把工具名写进 <see cref="JUNK_DIRECTORIES"/>：
+        /// 硬编码 <c>.remux-trash</c> 等于把某个外部工具的临时目录名固化进产品，工具改名、换工具、
+        /// 多工具并存就漏；Windows 又不把点号目录标成隐藏属性，靠 <see cref="FileAttributes.Hidden"/>
+        /// 也挡不住。约定俗成的「点号开头 = 元数据 / 临时」才是可维护的判据。
+        /// </para>
+        /// <para>
+        /// 相对路径段 <c>.</c> 与 <c>..</c> 不是目录名，显式放过（<c>G:\a\b\..\c.mp4</c> 不因这两段被误判）。
+        /// 盘符段（<c>G:</c>）不以 <c>.</c> 开头，不受影响。带点的<b>文件名</b>（<c>short.mp4</c>、
+        /// <c>ssis-881-4k.mp4</c>）同样不受影响；只有文件名的<b>首字符</b>是 <c>.</c> 时才按规则跳过——
+        /// 那本身就是「别扫」的点文件，与 <c>._</c> 前缀规则同一个语义。
         /// </para>
         /// <para>
         /// 零字节文件<b>不</b>在这里过滤：是否跳过由「最小文件大小」决定
@@ -227,10 +254,21 @@ namespace Jvedio
             // 这样 $RECYCLE.BIN\.Trashes 之类嵌套目录里的文件也不会被收进来。
             string[] segments = path.Split(PATH_SEPARATORS, StringSplitOptions.RemoveEmptyEntries);
             foreach (string segment in segments) {
+                // 相对路径段 "." / ".." 是导航符，不是目录名：放过它们，
+                // 否则 "G:\a\b\..\c.mp4" 会因为中间那个 ".." 被当成点号目录而整条误杀。
+                if (segment == "." || segment == "..")
+                    continue;
+
+                // 显式名单（不以 "." 开头的那批：$RECYCLE.BIN 等）
                 foreach (string junkDir in JUNK_DIRECTORIES) {
                     if (segment.Equals(junkDir, StringComparison.OrdinalIgnoreCase))
                         return true;
                 }
+
+                // 通用点号规则：任何一级目录以 "." 开头即整条跳过（系统回收站 + 外部工具的临时/回收目录）。
+                // 盘符段 "G:" 首字符不是 "."，正常媒体文件名（short.mp4）首字符也不是 "."，不会被误伤。
+                if (segment[0] == '.')
+                    return true;
             }
 
             return false;
