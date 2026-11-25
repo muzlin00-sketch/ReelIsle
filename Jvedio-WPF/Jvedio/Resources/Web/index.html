@@ -1274,7 +1274,11 @@ html {
 .cast-disconnect:active { background: rgba(255,255,255,.12); }
 
 .video-wrap {
-  flex: 1;
+  /* 高度不再无条件吃满：由 buildControls 里的 hugVideo() 按「画面比例 + 可用空间」
+     写成具体像素（竖屏 390 宽 16:9 片 = 219px，正好是画面高）。原来是 flex:1，
+     画面 219 高却占 503 高，上下各留 200/146px 纯黑，信息面板还被挤到 287。
+     投屏模式没有画面，用 .player-page.casting 恢复吃满（见下）。 */
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1302,6 +1306,17 @@ html {
   object-fit: contain;
   display: block;
   background: #000;
+}
+
+/* 投屏模式：视频区里没有本机画面，装的是遥控面板（设备名/进度/按键），
+   高度必须吃满剩余空间，所以把 hugVideo() 算的像素高度让开。
+   同时把信息面板按内容高度收住，否则两个 flex:1 会平分剩余高度，
+   遥控面板只剩一半、被挤成一团（实测 380 vs 790）。 */
+.player-page.casting .video-wrap {
+  flex: 1 1 auto;
+}
+.player-page.casting .player-meta {
+  flex: 0 1 auto;
 }
 
 /* ============================================================
@@ -1398,6 +1413,11 @@ html {
 }
 
 .vc-bottom {
+  /* 画面很窄时（9:16 竖片横屏只有 153 宽）一整行控件塞不下，按钮会被甩到画面外。
+     所以底部条按 measure() 算出的 --bar-w 撑开、用负 margin-left 居中；
+     画面本来就够宽时（横屏 483、竖屏 390）它就等于画面宽度，行为不变。 */
+  width: var(--bar-w, 100%);
+  margin-left: var(--bar-x, 0px);
   padding: 10px 12px calc(var(--safe-bottom) + 10px);
   background: linear-gradient(to top, rgba(0,0,0,.72), rgba(0,0,0,0));
   pointer-events: auto;
@@ -1652,14 +1672,15 @@ html {
 .video-wrap:-webkit-full-screen .vc { position: absolute; }
 
 .player-meta {
-  flex-shrink: 0;
+  /* 画面按自身比例只占一小条后，腾出来的高度全归信息区（flex:1 长满）。
+     原来是 flex-shrink:0 + 34vh 死上限：画面挪走的高度只能空成一条黑带，
+     面板还得内部滚动。横屏矮视口另有 76px 上限（见 landscape 段），
+     那里 76 正好等于剩余高度，不会长出来。 */
+  flex: 1 1 auto;
   padding: var(--sp-3) var(--sp-4) calc(var(--sp-4) + var(--safe-bottom));
   color: #C9C6C1;
   font-size: var(--fs-caption);
-  max-height: 34vh;
-  max-height: 34dvh;
-  /* 同为 flex 子项，min-height:auto 会让 max-height 失效（撑破布局），
-     设 0 后才会真正在 34vh 处截断并内部滚动。 */
+  /* 同为 flex 子项，min-height:auto 会让它被内容撑破、内部滚动失效 */
   min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
@@ -4275,8 +4296,64 @@ html {
     var videoRect = { left: 0, top: 0, w: 0, h: 0 };
     var trackWidth = 0;        // updateProgress / 手势用；只能读，不要每 tick 重新量
     var layoutRaf = 0;
+    var wrapHugH = 0;          // hugVideo() 写进 .video-wrap 的像素高度（0 = 没写/全屏）
+    var headEl = playerPage.querySelector('.player-head');
+
+    /* 把 .video-wrap 的高度钉在「画面本身」上，不再无条件吃满剩余高度。
+
+       动因：竖屏 390×844 里 wrap 拿 503 高、16:9 的画面只有 219，
+       上下各 200/146px 纯黑，信息面板还被压到 287 得内部滚动。
+
+       高度 = min(可用空间, 按宽度铺满时的画面高)：
+         · 按宽度铺满时的画面高 = wrapW / (视频宽高比)，**不写死 16:9**，
+           9:16 竖片在这里会算出 693，再被可用空间截到上限，于是横屏时
+           左右留边、竖屏时不溢出；
+         · 可用空间 = 页面高 - 顶栏高 - 给信息面板留的下限
+           （下限取 meta 的 max-height：横屏 76px；竖屏没有上限，按 160 兜底）。
+
+       循环依赖是刻意避开的：上面三项都不读 wrap 当前高度，也不读 meta 实测高度，
+       所以改 wrap 高度不会反过来改变算出来的值（否则 rAF 里会来回抖）。 */
+    function hugVideo() {
+      // 投屏模式：本机 <video> 已经摘掉，视频区装的是遥控面板，交给 CSS 吃满
+      if (!video.isConnected) {
+        if (wrapHugH) { videoWrap.style.height = ''; wrapHugH = 0; }
+        return;
+      }
+      // 全屏：尺寸由浏览器铺满，别用像素高度把全屏元素缩小
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        if (wrapHugH) { videoWrap.style.height = ''; wrapHugH = 0; }
+        return;
+      }
+      var pr = playerPage.getBoundingClientRect();
+      if (pr.height < 120) return;      // 页面还没显示出来，等 ResizeObserver 再触发
+      var headH = headEl ? headEl.getBoundingClientRect().height : 0;
+      var vw = video.videoWidth || 0;
+      var vh = video.videoHeight || 0;
+      var ratio = (vw > 0 && vh > 0) ? (vw / vh) : (16 / 9);
+      var metaCap = parseFloat(getComputedStyle(playerMeta).maxHeight);
+      var metaMin = isFinite(metaCap) ? metaCap : 160;
+      var avail = pr.height - headH - metaMin;
+      var wrapW = videoWrap.getBoundingClientRect().width || pr.width;
+      var h = Math.max(80, Math.min(avail, wrapW / ratio));
+      // 不取整：down 到 219 会把 219.4 的画面裁掉半像素，两侧多出黑缝
+      var next = Math.round(h * 100) / 100;
+      if (Math.abs(next - wrapHugH) > 0.5) {
+        videoWrap.style.height = next + 'px';
+        // 写后读：低于画面盒尺寸的小片源（480×270 之类）不会放大到算出来的高度，
+        // 元素按原尺寸居中，wrap 就会多出 1~2px 黑带。把 wrap 收到元素实际高度。
+        // 必须「写后读」——元素的高度上限来自 wrap，先写才知道它最终多高；
+        // 下一次量的时候 h 会算回原值，但收完的结果与 wrapHugH 相等，不会来回抖。
+        var er = video.getBoundingClientRect();
+        if (er.height > 0 && er.height < next - 0.5) {
+          next = Math.round(er.height * 100) / 100;
+          videoWrap.style.height = next + 'px';
+        }
+        wrapHugH = next;
+      }
+    }
 
     function measure() {
+      hugVideo();
       var wr = videoWrap.getBoundingClientRect();
       var vr = video.getBoundingClientRect();
       var vw = video.videoWidth || 0;
@@ -4299,6 +4376,23 @@ html {
       // 上面刚改过 .vc 的尺寸，这里读轨道就是新宽度（一次性强制回流，只在尺寸变化时发生）
       var tr = track.getBoundingClientRect();
       trackWidth = tr.width || 0;
+
+      /* 底部控件条至少要放得下一整行（播放/±10/时间/倍速/全屏）。
+         画面够宽时它 = 画面宽，什么都不变；9:16 片横屏画面只有 153 宽时，
+         一整行约 380，硬塞会把按钮甩到画面外（实测倍速/全屏跑到画面右侧）。
+         宽度用「按钮实测宽 + 时间预留 110px + 间距 + 内边距」算，
+         不读当前时间文案——否则 "00:00" 与 "1:59:09" 会让撑开的宽度来回跳。 */
+      var rowStyle = getComputedStyle(row);
+      var rowGap = parseFloat(rowStyle.columnGap || rowStyle.gap) || 0;
+      var rowNeed = 24 + rowGap * (row.children.length - 1) + 110
+        + playBtn.getBoundingClientRect().width
+        + backBtn10.getBoundingClientRect().width
+        + fwdBtn10.getBoundingClientRect().width
+        + rateBtn.getBoundingClientRect().width
+        + fullBtn.getBoundingClientRect().width;
+      var barW = Math.min(Math.max(w, rowNeed), Math.max(w, wr.width - 8));
+      vc.style.setProperty('--bar-w', barW + 'px');
+      vc.style.setProperty('--bar-x', ((w - barW) / 2) + 'px');
     }
 
     function layout() {
@@ -5374,6 +5468,10 @@ html {
    */
   function setCastChrome(on) {
     playerMeta.classList.toggle('cast-mode', !!on);
+    // 投屏时视频区没有本机画面，改成吃满剩余高度装遥控面板：
+    // 光靠 CSS 还不够，hugVideo() 写的是行内像素高度，得一起清掉。
+    playerPage.classList.toggle('casting', !!on);
+    if (on) videoWrap.style.height = '';
   }
 
   /**
