@@ -877,6 +877,13 @@ html {
 }
 .player-page.show { display: flex; }
 
+/* 全屏时隐藏页面顶栏（标题 + 返回 + 投屏）。
+   全屏由 .video-wrap 承担，控件层的 .vc-top 提供标题与退出按钮；
+   两边同时显示就是「同一部片两个标题、两个退出入口」。
+   用 JS 在 fullscreenchange 里加的类，而不是 :fullscreen 选择器：
+   全屏元素是 .video-wrap，:fullscreen 匹配不到它的祖先 .player-page。 */
+.player-page.fs .player-head { display: none; }
+
 .player-head {
   display: flex;
   align-items: center;
@@ -1276,7 +1283,15 @@ html {
    ============================================================ */
 .vc {
   position: absolute;
-  inset: 0;
+  /* 控件层不再铺满整个 .video-wrap，而是对齐「视频实际显示区」：
+     video 是 object-fit:contain，竖屏时 390 宽的 16:9 片只在 844 高的屏中间占
+     约 219px，铺满容器会让底部控件离画面 500px、中央按钮也不在画面中心。
+     这四个变量由 JS 用 videoWidth/videoHeight + 容器尺寸算出来（layout()），
+     ResizeObserver / loadedmetadata / fullscreenchange 时刷新；算不出来时退回铺满。 */
+  left: var(--video-left, 0px);
+  top: var(--video-top, 0px);
+  width: var(--video-w, 100%);
+  height: var(--video-h, 100%);
   z-index: 5;
   display: flex;
   flex-direction: column;
@@ -1297,11 +1312,11 @@ html {
 .vc.hidden { opacity: 0; pointer-events: none; }
 .vc.hidden * { pointer-events: none; }
 /* 唯一例外：进度条。
-   控件淡出后它虽然看不见，但底部那一条仍必须能接住手指——
+   控件淡出后它虽然看不见，但画面底部那一条仍必须能接住手指——
    否则「点过快进/双击跳过，等控件自动隐藏后再点进度条」会完全没反应，
-   连控件都唤不回来（竖屏时视频只占屏幕中间一条，点在底部黑边上
-   既不是 <video> 也不是控件，事件直接掉在地上）。
-   按下时 dragStart 会立刻 showUi()，用户看到的就是即将跳到的位置。 */
+   连控件都唤不回来。按下时 dragStart 会立刻 showUi()，
+   用户看到的就是即将跳到的位置。
+   （画面外的黑边不归控件管：那儿由 .video-wrap 的点击/横滑统一处理。） */
 .vc.hidden .vc-progress,
 .vc.hidden .vc-progress * { pointer-events: auto; }
 
@@ -1428,23 +1443,40 @@ html {
 /* 拖动中不要过渡：位置每帧跟着手指走，160ms 缓动会让滑块明显滞后于手指 */
 .vc-progress.dragging .vc-thumb { transition: none; }
 
-/* 拖动时显示的时间气泡 */
-.vc-bubble {
+/* 时间提示：进度条拖动与画面横滑共用同一个组件。
+   原来这里是 .vc-bubble（11px/圆角 5/纯时间），横滑那边另有一套
+   .vc-swipe-tip（17px + 12px/圆角 12/「目标 / 总长 + 增量」两行），
+   同一件事两种视觉语言。现在统一成一个 .vc-hint + 一句
+   「目标 12:34（+23s）」，两种手势只是停靠位置不同：
+   拖动时贴在轨道上方跟着手指（.drag），横滑时浮在画面上方（默认）。 */
+.vc-hint {
   position: absolute;
-  bottom: 26px;
+  left: 50%;
+  top: 18%;
   transform: translateX(-50%);
-  padding: 3px 8px;
-  border-radius: 5px;
-  background: rgba(0,0,0,.8);
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: rgba(0,0,0,.72);
   color: #fff;
-  font-size: 11px;
+  font-size: 13px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   pointer-events: none;
   opacity: 0;
-  transition: opacity .15s;
+  transition: opacity .18s;
+  z-index: 6;
 }
-.vc-progress.dragging .vc-bubble { opacity: 1; }
+.vc-hint.show { opacity: 1; }
+/* 拖进度条：贴在轨道正上方，横向跟着手指（--hint-bottom / --hint-x 由 JS 算，
+   算不出来时退回底部 60px，不会飞到画面外） */
+.vc-hint.drag {
+  top: auto;
+  bottom: var(--hint-bottom, 60px);
+  left: var(--hint-x, 50%);
+}
+.vc-hint-delta.fwd { color: #7BD88F; }
+.vc-hint-delta.back { color: #FFA857; }
 
 .vc-row {
   display: flex;
@@ -1552,52 +1584,17 @@ html {
 .vc-skip.right { right: 10%; }
 .vc-skip.show { opacity: 1; }
 
-/* 横向滑动时的位置预览浮层
-   放画面上方 18% 处：太低会和画面内容/水印打架，
-   太高会被顶部标题栏压住。全屏时同样适用。 */
-.vc-swipe-tip {
-  position: absolute;
-  top: 18%;
-  left: 50%;
-  transform: translate(-50%, -6px);
-  padding: 9px 18px;
-  border-radius: 12px;
-  /* 不要 backdrop-filter：浮层压在 <video> 上，移动端每帧都要重算模糊合成。
-     rgba(0,0,0,.72) 的背景已经足够可读。 */
-  background: rgba(0,0,0,.72);
-  color: #fff;
-  text-align: center;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity .18s, transform .18s;
-  white-space: nowrap;
-  z-index: 6;
-}
-.vc-swipe-tip.show {
-  opacity: 1;
-  transform: translate(-50%, 0);
-}
-.vc-swipe-tip-time {
-  font-family: Consolas, monospace;
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: .5px;
-}
-.vc-swipe-tip-delta {
-  margin-top: 2px;
-  font-family: Consolas, monospace;
-  font-size: 12px;
-  font-weight: 600;
-}
-.vc-swipe-tip-delta.fwd { color: #7BD88F; }
-.vc-swipe-tip-delta.back { color: #FFA857; }
+/* 横滑位置预览：已并入上面的 .vc-hint（18% 就是它默认的停靠位置：
+   太低会和画面内容/水印打架，太高会被顶部标题栏压住；全屏同样适用）。 */
 
 /* 滑动中：把进度条保持在可见状态，让用户看到位置变化 */
 .vc.swiping .vc-bottom { opacity: 1; pointer-events: auto; }
 
-/* 真·全屏时（Fullscreen API），控件铺满 */
+/* 真·全屏时（Fullscreen API），控件层仍对齐视频显示区；
+   尺寸变化由 fullscreenchange -> layout() 与 ResizeObserver 重算，
+   不能在这里写死 inset:0，否则会把算好的 --video-* 顶掉。 */
 .video-wrap:fullscreen .vc,
-.video-wrap:-webkit-full-screen .vc { position: absolute; inset: 0; }
+.video-wrap:-webkit-full-screen .vc { position: absolute; }
 
 .player-meta {
   flex-shrink: 0;
@@ -2774,6 +2771,10 @@ html {
   // 当前播放器实例的「显示控件」入口（buildControls 里挂上，供全屏校正调用）
   var playerShowUi = null;
 
+  // 当前播放器实例的「重量显示区」入口（全屏进出后 .video-wrap 尺寸变了，
+  // ResizeObserver 一般也会触发，但全屏切换那一帧尺寸可能还没落地，显式补一次）
+  var playerLayout = null;
+
   /**
    * 退出所有形态的全屏：标准、WebKit、iOS 原生视频全屏。
    *
@@ -2821,12 +2822,19 @@ html {
     var fb = videoWrap.querySelector('.vc-btn.full');
     if (fb) fb.innerHTML = fs ? ICON.exitFull : ICON.full;
 
+    // 全屏时页面顶栏（标题/返回/投屏）与控件层的 .vc-top 重复：
+    // 只保留 .vc-top 那套（它带退出按钮），页面顶栏整个让位。
+    playerPage.classList.toggle('fs', fs);
+
     if (!playerPage.classList.contains('show')) {
       exitAllFullscreen(videoWrap.querySelector('video'));
       var vc = videoWrap.querySelector('.vc');
       if (vc) vc.classList.remove('hidden');
       return;
     }
+
+    // 全屏进出后 .video-wrap 的尺寸变了：控件层要重新对齐视频显示区
+    if (playerLayout) playerLayout();
 
     if (!fs && playerShowUi) playerShowUi();
   }
@@ -4119,12 +4127,10 @@ html {
     var buffer = el('div', 'vc-buffer');
     var played = el('div', 'vc-played');
     var thumb = el('div', 'vc-thumb');
-    var bubble = el('div', 'vc-bubble', '00:00');
     track.appendChild(buffer);
     track.appendChild(played);
     track.appendChild(thumb);
     prog.appendChild(track);
-    prog.appendChild(bubble);
 
     var row = el('div', 'vc-row');
     var playBtn = el('button', 'vc-btn play');
@@ -4196,6 +4202,104 @@ html {
 
     videoWrap.appendChild(vc);
 
+    /* ---------- 视频显示区度量（控件对齐 + 轨道宽度缓存） ----------
+
+       两件事共用一次测量：
+
+       1) 控件层对齐「视频实际显示区」。<video> 是 object-fit:contain，
+          元素盒子在某些比例下比画面本身大（横屏 844×390 的 16:9 片，元素盒
+          844 宽而画面只有 587 宽），所以不能拿 video.getBoundingClientRect()
+          当显示区，必须按 videoWidth/videoHeight 算 contain 之后的矩形。
+          竖屏 390×844 时画面只有约 219 高：控件不跟过去的话，底部条离画面
+          500px、中央按钮也不在画面上。
+
+       2) 轨道宽度缓存。updateProgress 每 tick 读 track.clientWidth 是 layout
+          read，播放中每秒 4 次 timeupdate 都在「读布局 → 写 style」之间来回抖。
+          宽度只在尺寸变化时变，交给 ResizeObserver 缓存成 trackWidth。
+    */
+    var videoRect = { left: 0, top: 0, w: 0, h: 0 };
+    var trackWidth = 0;        // updateProgress / 手势用；只能读，不要每 tick 重新量
+    var layoutRaf = 0;
+
+    function measure() {
+      var wr = videoWrap.getBoundingClientRect();
+      var vr = video.getBoundingClientRect();
+      var vw = video.videoWidth || 0;
+      var vh = video.videoHeight || 0;
+      var left = 0, top = 0, w = wr.width, h = wr.height;
+      if (vw > 0 && vh > 0 && vr.width > 0 && vr.height > 0) {
+        var scale = Math.min(vr.width / vw, vr.height / vh);
+        w = vw * scale;
+        h = vh * scale;
+        left = (vr.left - wr.left) + (vr.width - w) / 2;
+        top = (vr.top - wr.top) + (vr.height - h) / 2;
+      }
+      videoRect = { left: left, top: top, w: w, h: h };
+      // 算不出来（还没 metadata）时退回铺满容器：控件至少是能点的
+      vc.style.setProperty('--video-left', left + 'px');
+      vc.style.setProperty('--video-top', top + 'px');
+      vc.style.setProperty('--video-w', w + 'px');
+      vc.style.setProperty('--video-h', h + 'px');
+
+      // 上面刚改过 .vc 的尺寸，这里读轨道就是新宽度（一次性强制回流，只在尺寸变化时发生）
+      var tr = track.getBoundingClientRect();
+      trackWidth = tr.width || 0;
+    }
+
+    function layout() {
+      // rAF 合并：ResizeObserver 一帧内可能连发多次
+      if (layoutRaf) return;
+      layoutRaf = requestAnimationFrame(function () {
+        layoutRaf = 0;
+        measure();
+        updateProgress();
+      });
+    }
+
+    var layoutRO = null;
+    if (typeof ResizeObserver === 'function') {
+      layoutRO = new ResizeObserver(layout);
+      layoutRO.observe(videoWrap);
+      layoutRO.observe(video);
+    }
+    // 交给 releaseVideo 统一断开，否则关页后观察器还抓着整棵控件树
+    video._vcLayoutRO = layoutRO;
+    video._vcCancelLayout = function () {
+      if (layoutRaf) { cancelAnimationFrame(layoutRaf); layoutRaf = 0; }
+    };
+
+    /* ---------- 统一时间提示（进度条拖动 / 画面横滑共用） ----------
+       同一套样式、同一句文案「目标 12:34（+23s）」，
+       只是停靠位置不同：拖动贴轨道上方，横滑浮在画面上方。 */
+    var hint = el('div', 'vc-hint');
+    var hintMain = el('span', 'vc-hint-main', '');
+    var hintDelta = el('span', 'vc-hint-delta', '');
+    hint.appendChild(hintMain);
+    hint.appendChild(hintDelta);
+    vc.appendChild(hint);
+
+    function hintShow(mode) {
+      hint.classList.remove('drag');
+      hint.classList.remove('swipe');
+      hint.classList.add(mode);
+      hint.classList.add('show');
+    }
+
+    function hintHide() {
+      hint.classList.remove('show');
+    }
+
+    /** 两种手势共用：目标位置 + 相对起手位置的增量。 */
+    function paintHint(target, base) {
+      var d = Math.round(target - base);
+      var sign = d < 0 ? '-' : '+';
+      var ad = Math.abs(d);
+      hintMain.textContent = '目标 ' + fmtTime(target);
+      // 1 分钟以内用「+23s」这种紧凑写法，更长用「+12:34」，避免长片提示过长
+      hintDelta.textContent = '（' + sign + (ad < 60 ? ad + 's' : fmtTime(ad)) + '）';
+      hintDelta.className = 'vc-hint-delta ' + (sign === '-' ? 'back' : 'fwd');
+    }
+
     /* ---------- 状态同步 ---------- */
 
     function setPlayIcon() {
@@ -4212,14 +4316,14 @@ html {
 
       var dur = video.duration;
       var cur = video.currentTime;
-      // 先读后写：clientWidth 会触发样式/布局计算，必须在写 style 之前读，
-      // 否则每 tick 都在「写 → 读 → 写」之间来回抖（layout thrashing）。
-      var trackW = track.clientWidth;
+      // 轨道宽度读缓存（ResizeObserver 维护），不再每 tick 读 clientWidth：
+      // 那是一次 layout read，播放中每秒 4 次 timeupdate 都在「读 → 写」间抖。
+      var trackW = trackWidth;
       if (isFinite(dur) && dur > 0) {
         var ratio = Math.max(0, Math.min(1, cur / dur));
         played.style.transform = 'scaleX(' + ratio + ')';
         // 滑块位置用 --x + translateX 表达，不再写 left 百分比（layout 属性）
-        thumb.style.setProperty('--x', (ratio * trackW) + 'px');
+        if (trackW > 0) thumb.style.setProperty('--x', (ratio * trackW) + 'px');
       }
       curEl.textContent = fmtTime(cur);
       durEl.textContent = isFinite(dur) ? fmtTime(dur) : '--:--';
@@ -4239,6 +4343,8 @@ html {
        releaseVideo 里没有任何办法解绑，闭包会跟着 video 一直活着。 */
 
     function onLoadedMetadata() {
+      // videoWidth/videoHeight 这时才有：同步重量一次显示区矩形（控件对齐靠它）
+      measure();
       updateProgress();
       durEl.textContent = fmtTime(video.duration);
     }
@@ -4372,6 +4478,11 @@ html {
 
     function seekBy(delta) {
       var t = Math.max(0, Math.min(video.duration || 0, video.currentTime + delta));
+      // 用户自己定位过，就别再被「续播」拉回历史位置：
+      // 否则本次没读到历史进度时，一次拖拽会先 seek 到目标，
+      // 'seeked' 把新位置写盘，随后 'canplay' 又按下这次写盘的值再 seek 一次
+      //（实测：一次拖动产生 2 条 seeking）。
+      resumeApplied = true;
       video.currentTime = t;
       updateProgress();
     }
@@ -4396,20 +4507,72 @@ html {
       pointerId: null,
       startX: 0,
       startY: 0,
-      startTime: 0,
+      pressAt: 0,        // 按下时刻（performance.now），长按加速与单击判据都用它
+      startTime: 0,      // 起手时的播放位置（提示里的增量基准）
       targetTime: 0,
       spanW: 0,          // 位移→秒数的参考宽度（视频显示宽度）
-      trackW: 0,         // 滑块定位用的轨道宽度
+      trackW: 0,         // 滑块定位用的轨道宽度（手势开始时从缓存取一次）
       trackRect: null,   // 拖动开始量一次，move 期间不再读布局
+      vcRect: null,      // 拖动提示夹边用的控件层矩形（同上，只量一次）
+      hintHalf: 0,       // 提示半宽（拖动开始时量一次）
       raf: 0
     };
 
     // 手势参数（与《设计规范·手势与触摸》一致）
     var SWIPE_THRESHOLD = 12;   // 小于此位移当点击
     var SWIPE_SPAN_SEC = 90;    // 整屏宽位移至少对应 90 秒：短片更细腻，长片仍按比例放大
-    var TAP_DELAY = 300;        // 单击等双击判定
+    var TAP_MAX_MOVE = 8;       // 单击允许的最大位移
+    var TAP_MAX_MS = 250;       // 单击要求在这个时长内抬手
+    var DOUBLE_TAP_MS = 300;    // 双击判定窗口
+    var DOUBLE_TAP_DIST = 10;   // 双击允许的横向偏差
     var CLICK_GUARD_MS = 350;   // 手势结束后屏蔽紧随的合成 click
     var lastGestureEndAt = 0;
+
+    /* ---- 位移→秒数的阻尼曲线（第 3 项） ----
+       《设计规范》的约定是「整屏 = 全片」，这条不动：
+       f(1) 归一成 1，手指滑过整个视频显示宽度仍然正好走完整片时长。
+       但纯线性映射在长片上太灵敏（2 小时片 10px ≈ 184 秒，手一抖跳几分钟），
+       所以中间插一条曲线：
+         · 位移前 15%：增益 0.40（精细区，微调靠它）
+         · 之后线性升到 1.6（粗调区，快速甩动照样能一屏走完）
+         · 按住超过 400ms 后再整体 ×2.5（长按加速，长片定位用）
+       曲线在 [0,1] 上的积分是 1.165，归一化后精细区实际增益 0.343、
+       粗调区 0.858→1.373 —— f(1) 仍严格等于 1。
+       2 小时片 10px：0.343×10/390×7200 ≈ 63 秒（原来 184 秒）。 */
+    var SWIPE_CURVE = {
+      fine: 0.15,        // 精细区占位移的比例
+      fineGain: 0.40,    // 精细区增益
+      coarseGain0: 1.0,  // 粗调区起点增益
+      coarseGain1: 1.6,  // 粗调区终点增益
+      holdMs: 400,       // 按住多久进入加速
+      holdGain: 2.5      // 长按加速倍率
+    };
+
+    function swipeCurveRaw(u) {
+      var a = SWIPE_CURVE.fine;
+      if (u <= 0) return 0;
+      if (u <= a) return SWIPE_CURVE.fineGain * u;
+      var k = Math.min(u, 1) - a;
+      var span = 1 - a;
+      // 粗调区增益从 coarseGain0 线性升到 coarseGain1，按梯形积分
+      var area = SWIPE_CURVE.coarseGain0 * k +
+        (SWIPE_CURVE.coarseGain1 - SWIPE_CURVE.coarseGain0) * k * k / (2 * span);
+      return SWIPE_CURVE.fineGain * a + area;
+    }
+    var SWIPE_CURVE_UNIT = swipeCurveRaw(1);   // 归一化因子：保证 f(1)=1
+
+    /** |位移比例| -> |时间比例|，单调、f(1)=1；超过一屏宽按末段增益线性外推。 */
+    function swipeCurve(u) {
+      if (u <= 1) return swipeCurveRaw(u) / SWIPE_CURVE_UNIT;
+      var extra = (u - 1) * SWIPE_CURVE.coarseGain1;
+      return (SWIPE_CURVE_UNIT + extra) / SWIPE_CURVE_UNIT;
+    }
+
+    /** 当前是否处于长按加速态 */
+    function swipeHeld() {
+      return GESTURE.pressAt > 0 &&
+        (performance.now() - GESTURE.pressAt) > SWIPE_CURVE.holdMs;
+    }
 
     function gestureBusy() {
       return GESTURE.mode === 'drag' || GESTURE.mode === 'swipe';
@@ -4454,8 +4617,16 @@ html {
       ratio = Math.max(0, Math.min(1, ratio));      // 拖出轨道两侧都夹在 0~duration
       GESTURE.targetTime = ratio * (video.duration || 0);
 
-      bubble.textContent = fmtTime(GESTURE.targetTime);
-      bubble.style.left = Math.max(0, Math.min(rect.width, clientX - rect.left)) + 'px';
+      paintHint(GESTURE.targetTime, GESTURE.startTime);
+      // 提示横向跟着手指，并夹在画面内：夹在画面内是说「显示区矩形」，
+      // 不让它飘到黑边或画面外去。
+      var vr = GESTURE.vcRect;
+      if (vr) {
+        var half = GESTURE.hintHalf || 60;
+        var x = clientX - vr.left;
+        x = Math.max(half + 4, Math.min(vr.width - half - 4, x));
+        hint.style.setProperty('--hint-x', x + 'px');
+      }
       schedulePreview();
     }
 
@@ -4463,7 +4634,7 @@ html {
       if (e.button != null && e.button > 0) return;       // 只认主键/单指
       var dur = video.duration;
       if (!isFinite(dur) || dur <= 0) return;
-      if (GESTURE.mode === 'swipe') return;               // 已经在横滑，不再抢
+      if (GESTURE.mode !== 'idle') return;                // 已有手势（含横滑）在身，不抢
 
       e.stopPropagation();   // 轨道归进度条：不要再起横滑快进
       e.preventDefault();    // 不生成合成 click，也不触发滚动
@@ -4471,10 +4642,13 @@ html {
       var trect = track.getBoundingClientRect();
       GESTURE.mode = 'drag';
       GESTURE.pointerId = e.pointerId;
+      GESTURE.pressAt = performance.now();
       GESTURE.trackRect = trect;
-      GESTURE.trackW = trect.width;
-      GESTURE.spanW = video.getBoundingClientRect().width || trect.width;
+      GESTURE.trackW = trackWidth || trect.width;
+      GESTURE.spanW = videoRect.w || video.getBoundingClientRect().width || trect.width;
+      GESTURE.startTime = video.currentTime;
       GESTURE.targetTime = video.currentTime;
+      GESTURE.vcRect = vc.getBoundingClientRect();
 
       clearTimeout(tapTimer);        // 作废待执行的单击切换，别在 seek 后把控件收起
       showUi();
@@ -4482,7 +4656,14 @@ html {
       prog.classList.add('dragging');
       try { prog.setPointerCapture(e.pointerId); } catch (err) { }
 
+      // 提示贴到轨道正上方（距控件层底部 = 轨道顶到 vc 底的距离 + 10px 间距）
+      hint.style.setProperty('--hint-bottom',
+        Math.max(8, GESTURE.vcRect.bottom - trect.top + 10) + 'px');
+      GESTURE.hintHalf = 0;
       paintDragAt(e.clientX);
+      GESTURE.hintHalf = hint.offsetWidth / 2 || 60;
+      paintDragAt(e.clientX);        // 用真实宽度再夹一次
+      hintShow('drag');
     }
 
     function dragMove(e) {
@@ -4504,12 +4685,16 @@ html {
       GESTURE.mode = 'idle';
       GESTURE.pointerId = null;
       GESTURE.trackRect = null;
+      GESTURE.vcRect = null;
       cancelPreview();
       prog.classList.remove('dragging');
+      hintHide();
+      if (e && e.pointerType === 'touch') touchEndedAt = performance.now();
       if (pid != null) { try { prog.releasePointerCapture(pid); } catch (err) { } }
 
       if (commit) {
         // 整段拖动只在这里 seek 一次，避免 seek 风暴
+        resumeApplied = true;      // 用户自己定位后不再被续播拉回（见 seekBy 的说明）
         video.currentTime = clampTime(target);
         lastGestureEndAt = Date.now();
       }
@@ -4530,17 +4715,20 @@ html {
     prog.addEventListener('lostpointercapture', function () { dragEnd(null, true); });
 
     /* ---- 单击 / 双击 ----
-       单击：切换控件显隐（300ms 延迟，等双击判定）
-       双击左/右半屏：快退 / 快进 10 秒
-       这是 YouTube / B站 移动端的通用交互，两者可以共存，
-       代价只是单击响应慢 300ms，用户几乎无感。
+       单击：切换控件显隐 —— 立刻执行，不再等 300ms。
+       双击左/右半屏：快退 / 快进 10 秒；若 300ms 内来了第二击，
+       先用 undoTap() 把上一击的显隐切换回滚，再跳转。
+
+       为什么现在能立刻执行：判据不再依赖时间窗——「位移 < 8px 且 250ms 内抬手」
+       由指针序列自己就能判定。代价是双击时控件会先切一下再回滚，
+       换来的是每次单击都即时响应。
 
        监听挂在 video-wrap 而不是 <video>：竖屏时视频只占屏幕中间一条，
        挂在 video 上等于「点黑边什么也不发生」——连控件都唤不出来。
     */
-    var tapTimer = null;
-    var lastTapTime = 0;
-    var lastTapX = 0;
+    var tapTimer = null;       // 现在只用于「横滑结束后延迟收起控件」
+    var lastTap = null;        // { at, x, prevHidden }：上一击，供双击回滚
+    var lastPointerTapAt = 0;  // 指针路径处理过点击的时刻（用来吞掉紧随的合成 click）
 
     function flashSkip(node) {
       node.classList.add('show');
@@ -4557,50 +4745,45 @@ html {
       uiVisibleAtTap = !vc.classList.contains('hidden');
     }
 
+    /** 回滚上一次单击造成的显隐切换（双击到来时调用）。 */
+    function undoTap() {
+      if (!lastTap) return;
+      if (lastTap.prevHidden) hideUi();
+      else showUi();
+      lastTap = null;
+    }
+
+    /** 指针序列判定出的「干净的点击」：立即生效，并留一份可回滚的记录。 */
+    function handleTap(clientX) {
+      lastPointerTapAt = performance.now();
+      var rect = videoWrap.getBoundingClientRect();
+      var x = clientX - rect.left;
+
+      // 双击：回滚上一击 + ±10 秒
+      if (lastTap && (performance.now() - lastTap.at) < DOUBLE_TAP_MS &&
+          Math.abs(clientX - lastTap.x) < DOUBLE_TAP_DIST) {
+        undoTap();
+        if (x < rect.width / 2) { seekBy(-10); flashSkip(skipL); }
+        else { seekBy(10); flashSkip(skipR); }
+        return;
+      }
+
+      var wasVisible = uiVisibleAtTap;      // 按下那一刻的快照（true = 当时可见）
+      if (wasVisible) hideUi();
+      else showUi();
+      lastTap = { at: performance.now(), x: clientX, prevHidden: !wasVisible };
+    }
+
+    /* 合成 click 兜底：键盘 / 读屏 / 老 WebView 不产生指针序列时还能用。
+       指针路径已经处理过的点击 600ms 内一律忽略，否则一次点击会切两次。 */
     function onPlayerClick(e) {
-      // 刚完成一次横向滑动/拖动：浏览器仍会补发 click，
-      // 不拦掉会导致手势结束后控件莫名切换显隐
+      if (performance.now() - lastPointerTapAt < 600) return;
       if (Date.now() - lastGestureEndAt < CLICK_GUARD_MS) return;
       if (GESTURE.mode !== 'idle') return;
       // 控件（底部按钮条 / 顶部栏 / 中央按钮 / 从头）自己处理点击
       if (e.target && e.target.closest &&
           e.target.closest('.vc-bottom, .vc-top, .vc-center, .vc-fromstart')) return;
-
-      var now = Date.now();
-      var rect = videoWrap.getBoundingClientRect();
-      var x = e.clientX - rect.left;
-
-      var isDouble = (now - lastTapTime < TAP_DELAY) && Math.abs(x - lastTapX) < 70;
-
-      if (isDouble) {
-        // 双击：取消待执行的单击动作，直接快进/快退
-        clearTimeout(tapTimer);
-        lastTapTime = 0;
-        if (x < rect.width / 2) {
-          seekBy(-10);
-          flashSkip(skipL);
-        } else {
-          seekBy(10);
-          flashSkip(skipR);
-        }
-        return;
-      }
-
-      lastTapTime = now;
-      lastTapX = x;
-
-      // 单击：延迟 300ms 执行，期间若来了第二击就作废。
-      //
-      // 判据必须用「按下那一刻」的快照，不能用执行时的 uiVisible：
-      // 手机上一次点击会连带触发一串合成事件（pointerdown -> mousemove -> click），
-      // mousemove 会先调 showUi() 把 uiVisible 改成 true，
-      // 300ms 后这里再读就是 true，于是「想唤出」变成「收起」——
-      // 表现就是控件隐藏后怎么点都唤不出来。
-      clearTimeout(tapTimer);
-      tapTimer = setTimeout(function () {
-        if (uiVisibleAtTap) hideUi();
-        else showUi();
-      }, TAP_DELAY);
+      handleTap(e.clientX);
     }
 
     // 属性赋值而不是 addEventListener：video-wrap 是跨播放页复用的静态容器，
@@ -4613,7 +4796,10 @@ html {
        关键设计（都有实测支撑，不要随手改）：
 
        1. 位移按「视频显示宽度 = 全片时长」映射；短片至少按 90 秒算，
-          否则 1px 走 0.2 秒、手一抖就跳十几秒（见 SWIPE_SPAN_SEC）。
+          否则 1px 走 0.2 秒、手一抖就跳十几秒（见 SWIPE_SPAN_SEC）；映射前先过阻尼曲线 swipeCurve，
+          前 15% 位移 ×0.343（精细），之后升到 ×1.373，曲线归一到 f(1)=1，
+          所以「整屏 = 全片」不变；长按 400ms 后再 ×2.5。
+          2 小时片 10px 现在约 63 秒（未加曲线时 184 秒）。
        2. 拖动中只改预览（rAF 合帧），不写 video.currentTime：
           每帧 seek 会反复中止缓冲，手机上直接卡成幻灯片。
        3. 方向判定（横向明显大于纵向才认）之前不做任何 seek，
@@ -4625,25 +4811,7 @@ html {
        5. pointercancel 只撤销、不 seek：取消不是用户松手。
     */
 
-    var swipeTip = el('div', 'vc-swipe-tip');
-    var swipeTipTime = el('div', 'vc-swipe-tip-time', '00:00');
-    var swipeTipDelta = el('div', 'vc-swipe-tip-delta', '');
-    swipeTip.appendChild(swipeTipTime);
-    swipeTip.appendChild(swipeTipDelta);
-    vc.appendChild(swipeTip);
-
-    function swipeTipHide() {
-      swipeTip.classList.remove('show');
-    }
-
-    function paintSwipeTip(t) {
-      var sign = t >= GESTURE.startTime ? '+' : '-';
-      var diff = Math.abs(Math.round(t - GESTURE.startTime));
-      swipeTipTime.textContent = fmtTime(t) + ' / ' + fmtTime(video.duration);
-      swipeTipDelta.textContent = sign + fmtTime(diff);
-      swipeTipDelta.className = 'vc-swipe-tip-delta ' + (sign === '+' ? 'fwd' : 'back');
-      swipeTip.classList.add('show');
-    }
+    /* 横滑提示已并入共用的 .vc-hint（见上面的统一时间提示），这里不再有独立组件。 */
 
     /* 一次手势只认「发起的那根手指」：多指同时按时不互相打架。 */
     function swipeBegin(e) {
@@ -4653,7 +4821,17 @@ html {
       // 控件区（底部按钮条 / 顶部栏 / 中央按钮 / 从头）自己处理，不算横滑起点
       if (e.target && e.target.closest &&
           e.target.closest('.vc-bottom, .vc-top, .vc-center, .vc-fromstart')) return;
-      if (GESTURE.mode === 'drag') return;     // 轨道已在拖
+      // 已经有一段手势在身：第二根手指直接忽略，绝不覆盖 GESTURE.pointerId。
+      // 否则双指误触会把第一根手指的手势「换人」——后面第一根手指的 move/up
+      // 全被 pointerId 判据挡掉，手势卡在半路，松手也不落定。
+      // 例外：只剩一个过期的 pending（合成事件 / 系统把指针序列丢了，
+      // 1 秒内既没有 up 也没有 cancel），就地复位，否则页面上所有点击都会被吞掉。
+      if (GESTURE.mode === 'drag' || GESTURE.mode === 'swipe') return;
+      if (GESTURE.mode === 'pending') {
+        if (GESTURE.pressAt && (performance.now() - GESTURE.pressAt) < 1000) return;
+        GESTURE.mode = 'idle';
+        GESTURE.pointerId = null;
+      }
 
       snapshotUiVisible();
       clearTimeout(tapTimer);                  // 按下即作废待执行的单击切换
@@ -4662,11 +4840,13 @@ html {
       GESTURE.pointerId = e.pointerId;
       GESTURE.startX = e.clientX;
       GESTURE.startY = e.clientY;
+      GESTURE.pressAt = performance.now();
       GESTURE.startTime = video.currentTime;
       GESTURE.targetTime = video.currentTime;
-      GESTURE.spanW = video.getBoundingClientRect().width ||
-        videoWrap.getBoundingClientRect().width || 1;
-      GESTURE.trackW = track.getBoundingClientRect().width;
+      // 「整屏 = 全片」的参考宽度是「视频显示宽度」，不是元素盒宽度
+      GESTURE.spanW = videoRect.w ||
+        video.getBoundingClientRect().width || videoWrap.getBoundingClientRect().width || 1;
+      GESTURE.trackW = trackWidth;
     }
 
     function swipeMove(e) {
@@ -4693,11 +4873,17 @@ html {
 
       if (e.cancelable) e.preventDefault();
 
-      // 整屏宽 ≈ max(全片时长, 90s)：短片不飘，长片仍能一屏走一大段
+      // 映射：位移先过阻尼曲线（低速精细 / 高速放大），再按「整屏 = 全片」放大。
+      // 曲线已归一到 f(1)=1，所以滑满整个画面宽度仍然正好走完整片时长。
       var span = Math.max(video.duration, SWIPE_SPAN_SEC);
-      var deltaSec = (dx / GESTURE.spanW) * span;
+      var u = Math.abs(dx) / GESTURE.spanW;
+      var ratio = swipeCurve(u);
+      // 长按加速：按住超过 400ms 后整体 ×2.5，长片定位不用来回搓好几次
+      if (swipeHeld()) ratio *= SWIPE_CURVE.holdGain;
+      var deltaSec = (dx < 0 ? -ratio : ratio) * span;
       GESTURE.targetTime = clampTime(GESTURE.startTime + deltaSec);
-      paintSwipeTip(GESTURE.targetTime);
+      paintHint(GESTURE.targetTime, GESTURE.startTime);
+      hintShow('swipe');
       schedulePreview();                        // 进度条/滑块同步跟手
     }
 
@@ -4711,17 +4897,29 @@ html {
       GESTURE.pointerId = null;
       cancelPreview();
       vc.classList.remove('swiping');
-      swipeTipHide();
+      hintHide();
+      // 触摸抬手：屏蔽紧随其后的合成 mousemove（见 mousemove 监听里的说明）
+      if (e && e.pointerType === 'touch') touchEndedAt = performance.now();
       if (pid != null) { try { videoWrap.releasePointerCapture(pid); } catch (err) { } }
 
       if (!wasSwiping) {
-        // 没到滑动判定：当普通点击处理（click 会照常触发，切控件显隐）
+        // 没到滑动判定：按「单击」处理。位移 <8px 且 250ms 内抬手才认，
+        // 否则既不是滑动也不是点击（轻微抖动 / 长按不动），什么都不做。
+        var dx = e.clientX - GESTURE.startX;
+        var dy = e.clientY - GESTURE.startY;
+        var dt = performance.now() - GESTURE.pressAt;
+        GESTURE.pressAt = 0;
         updateProgress();
+        if (Math.abs(dx) < TAP_MAX_MOVE && Math.abs(dy) < TAP_MAX_MOVE && dt < TAP_MAX_MS) {
+          handleTap(e.clientX);       // 立即执行，不等双击判定
+        }
         return;
       }
 
+      GESTURE.pressAt = 0;
       lastGestureEndAt = Date.now();
       if (commit) {
+        resumeApplied = true;                    // 用户自己定位后不再被续播拉回
         video.currentTime = clampTime(target);   // 松手才 seek，且只跳一次
       }
       updateProgress();
@@ -4811,10 +5009,21 @@ html {
     //
     // 这里保持「一动就唤出」：单击切换用的是 pointerdown 时的状态快照，
     // 所以 mousemove 提前唤出不会把「点一下唤出」变成「点一下收起」。
+    //
+    // 但触摸抬手后浏览器会补发一串合成鼠标事件（含 mousemove），
+    // 单击现在又是「抬手立即生效」：那条补发的 mousemove 会把刚收起的控件
+    // 立刻弹回来，表现为「点一下收起又自己出现」。所以 touch 抬手后
+    // 600ms 内的 mousemove 一律忽略——真鼠标不受影响。
+    var touchEndedAt = 0;
     videoWrap.addEventListener('mousemove', function () {
+      if (performance.now() - touchEndedAt < 600) return;
       showUi();
     });
     videoWrap.addEventListener('mouseleave', function () {
+      // 触摸抬手后浏览器补发的合成 mouseleave 同样要忽略：
+      // 单击现在「抬手立即生效」，这条 mouseleave 会在几毫秒后把刚唤出的控件
+      // 又收起来（横屏实测：点一下先显后隐，等于点不动）。
+      if (performance.now() - touchEndedAt < 600) return;
       if (!video.paused) hideUi();
     });
 
@@ -4837,7 +5046,9 @@ html {
 
     // 初始化
     playerShowUi = showUi;   // 供全屏状态校正使用（退出全屏后要重新显示控件）
+    playerLayout = layout;   // 全屏进出后重量显示区矩形
     setPlayIcon();
+    measure();               // 先量一次：控件对齐 + 轨道宽度缓存都要有初始值
     updateProgress();
     showUi();
   }
@@ -5037,6 +5248,8 @@ html {
     // 控件层的 showUi 闭包抓着 video、整棵控件树和各按钮，
     // 不置空的话关页后仍然可达，等于整棵树都留着。
     playerShowUi = null;
+    playerLayout = null;
+    playerPage.classList.remove('fs');
 
     // 主动点关闭时，要把 openPlayer 压入的历史记录回退掉，
     // 否则浏览器的返回栈里会残留一条，导致返回键要按两次。
@@ -5351,17 +5564,25 @@ html {
     });
     stopBtn.addEventListener('click', function () { stopCast(); });
 
-    /* ---------- 进度条拖拽 ---------- */
+    /* ---------- 进度条拖拽 ----------
+
+       与播放器那边同一套出口语义：pointerdown 起手 -> setPointerCapture ->
+       pointerup 落定 / pointercancel 与 lostpointercapture 只复位不 Seek。
+       原来这里只有 window 上的 move/up：没有捕获、也没有取消出口，
+       拖到一半被系统手势/来电打断时 dragging 永久为 true，
+       之后进度条再也拖不动（轮询还被 dragging 挡住，界面彻底卡死）。 */
 
     var dragging = false;
-    var dragTarget = 0;      // 拖拽中预计要跳到的秒数
+    var dragPointer = null;   // 正在拖的那根指针：第二根手指按下时不接管
+    var dragTarget = 0;       // 拖拽中预计要跳到的秒数
+    var dragRect = null;      // 起手时量一次，move 期间不再读布局
 
     /**
      * 根据手指/鼠标位置算出目标秒数。
      */
     function posFromEvent(e) {
-      var rect = track.getBoundingClientRect();
       var x = (e.touches && e.touches.length) ? e.touches[0].clientX : e.clientX;
+      var rect = dragRect || (dragRect = track.getBoundingClientRect());
       var ratio = (x - rect.left) / rect.width;
       if (ratio < 0) ratio = 0;
       if (ratio > 1) ratio = 1;
@@ -5384,64 +5605,80 @@ html {
 
     function onDragStart(e) {
       if (castDuration <= 0) return;    // 还没拿到总时长，无法定位
+      if (e.button != null && e.button > 0) return;
+      if (dragging) return;             // 已有手指在拖：第二根手指直接忽略
       dragging = true;
+      dragPointer = (e.pointerId != null) ? e.pointerId : null;
+      dragRect = track.getBoundingClientRect();
       track.classList.add('dragging');
+      // 捕获到轨道：手指拖出轨道范围也能继续收到 move，松手/取消都能收到出口事件
+      if (dragPointer != null) {
+        try { track.setPointerCapture(dragPointer); } catch (err) { }
+      }
       applyDragPreview(posFromEvent(e));
       e.preventDefault();
     }
 
     function onDragMove(e) {
       if (!dragging) return;
+      if (dragPointer != null && e.pointerId != null && e.pointerId !== dragPointer) return;
       applyDragPreview(posFromEvent(e));
       e.preventDefault();
     }
 
-    function onDragEnd(e) {
+    /**
+     * 结束拖动。
+     * @param {Event|null} e
+     * @param {boolean} commit true = 松手落定（发一次 Seek）；false = 取消（只复位）
+     */
+    function onDragEnd(e, commit) {
       if (!dragging) return;
-      dragging = false;
-      track.classList.remove('dragging');
-
       var target = dragTarget;
+      var pid = dragPointer;
+
+      dragging = false;
+      dragPointer = null;
+      dragRect = null;
+      track.classList.remove('dragging');
+      if (pid != null) { try { track.releasePointerCapture(pid); } catch (err) { } }
+      if (e && e.cancelable) e.preventDefault();
+      if (!commit) return;              // 取消不是松手：不 Seek，也不改 castPosition
+
       castPosition = target;
       castSeekTo(target);
-      if (e && e.cancelable) e.preventDefault();
     }
 
-    // 用 Pointer Events 一套代码兼容鼠标和触摸；
-    // 不支持时退回 mouse + touch 两套。
-    //
-    // move/up 挂在 window 上：手指拖出进度条范围也能继续拖。
-    // 但必须能解绑，否则每次进投屏页都会多叠一份监听，
-    // 拖一次进度条会发出 N 次 seek。
-    var dragEvents = window.PointerEvent
-      ? ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']
-      : ['mousedown', 'mousemove', 'mouseup', null];
-
-    track.addEventListener(dragEvents[0], onDragStart, { passive: false });
-    window.addEventListener(dragEvents[1], onDragMove, { passive: false });
-    window.addEventListener(dragEvents[2], onDragEnd);
-    if (dragEvents[3]) window.addEventListener(dragEvents[3], onDragEnd);
-
-    // 非 Pointer 环境额外补 touch（手机浏览器大多支持 Pointer，
-    // 但老版安卓 WebView 只认 touch）
-    var useTouch = !window.PointerEvent;
-    if (useTouch) {
+    // Pointer 环境：全部走轨道自己（有捕获，事件一定回到 track）。
+    // move/up 不再挂 window —— 挂着 window 的那套没有取消出口，正是卡死的来源。
+    if (window.PointerEvent) {
+      track.addEventListener('pointerdown', onDragStart, { passive: false });
+      track.addEventListener('pointermove', onDragMove, { passive: false });
+      track.addEventListener('pointerup', function (e) { onDragEnd(e, true); });
+      track.addEventListener('pointercancel', function (e) { onDragEnd(e, false); });
+      track.addEventListener('lostpointercapture', function () { onDragEnd(null, false); });
+    } else {
+      // 老版安卓 WebView 只认 mouse / touch 两套
+      track.addEventListener('mousedown', onDragStart, { passive: false });
+      window.addEventListener('mousemove', onDragMove, { passive: false });
+      window.addEventListener('mouseup', function (e) { onDragEnd(e, true); });
       track.addEventListener('touchstart', onDragStart, { passive: false });
       window.addEventListener('touchmove', onDragMove, { passive: false });
-      window.addEventListener('touchend', onDragEnd);
+      window.addEventListener('touchend', function (e) { onDragEnd(e, true); });
+      window.addEventListener('touchcancel', function (e) { onDragEnd(e, false); });
     }
 
-    // 面板被替换或销毁时解绑，避免监听泄漏
+    // 面板被替换或销毁时解绑，避免监听泄漏；拖拽状态一并复位
     castCleanup = function () {
-      track.removeEventListener(dragEvents[0], onDragStart);
-      window.removeEventListener(dragEvents[1], onDragMove);
-      window.removeEventListener(dragEvents[2], onDragEnd);
-      if (dragEvents[3]) window.removeEventListener(dragEvents[3], onDragEnd);
-      if (useTouch) {
+      if (window.PointerEvent) {
+        track.removeEventListener('pointerdown', onDragStart);
+        track.removeEventListener('pointermove', onDragMove);
+      } else {
+        track.removeEventListener('mousedown', onDragStart);
+        window.removeEventListener('mousemove', onDragMove);
+        track.removeEventListener('touchstart', onDragStart);
         window.removeEventListener('touchmove', onDragMove);
-        window.removeEventListener('touchend', onDragEnd);
       }
-      dragging = false;
+      onDragEnd(null, false);   // 退出面板时别把 dragging 留在 true
     };
 
     // 轮询状态。
@@ -5673,6 +5910,16 @@ html {
   function releaseVideo(video) {
     if (!video)
       return;
+
+    // 断开控件层的尺寸观察器：它抓着 videoWrap / video / 整棵控件树
+    if (video._vcLayoutRO) {
+      try { video._vcLayoutRO.disconnect(); } catch (e) { /* 忽略 */ }
+      video._vcLayoutRO = null;
+    }
+    if (video._vcCancelLayout) {
+      try { video._vcCancelLayout(); } catch (e) { /* 忽略 */ }
+      video._vcCancelLayout = null;
+    }
 
     try {
       video.pause();
