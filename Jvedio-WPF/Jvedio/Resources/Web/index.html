@@ -916,6 +916,34 @@ html {
   min-width: 0;
 }
 
+/* 横屏矮视口（手机横过来）：把高度还给画面。
+   390 高的横屏里，顶栏 54 + meta 的 34vh(=132.6) 只给画面剩 203，
+   16:9 片源被压成 361.6×203.4（只占屏幕 43% 宽、面积不到一半）。
+   这里顶栏压到 42、meta 压到 76（内部滚动），画面拿到 272 高、约 483 宽，
+   面积 +79%。竖屏一点不动：本段整体在 orientation:landscape 下才生效。 */
+@media (max-height: 560px) and (orientation: landscape) {
+  .player-page .player-head {
+    padding-top: calc(var(--safe-top) + 2px);
+    padding-bottom: 2px;
+  }
+  .player-page .player-meta {
+    /* 覆盖上面的 34vh / 34dvh：竖屏那套按视口比例给，横屏按像素卡死 */
+    max-height: 76px;
+    padding: 6px var(--sp-3);
+  }
+  /* 横屏画面更宽，控件区有富余：按钮放大到 44px 触摸目标 */
+  .player-page .vc-btn {
+    width: 44px;
+    height: 44px;
+  }
+  .player-page .vc-btn svg { width: 24px; height: 24px; }
+  .player-page .vc-btn.play svg { width: 28px; height: 28px; }
+  .player-page .vc-rate {
+    min-width: 44px;
+    height: 44px;
+  }
+}
+
 /* 播放页投屏按钮 */
 .cast-btn {
   width: 38px; height: 38px;
@@ -1262,8 +1290,16 @@ html {
   touch-action: none;
 }
 .video-wrap video {
-  width: 100%;
+  /* 元素的盒子 = 画面本身：宽高 auto（取片源固有比例），再用 max-* 夹进容器。
+     原来写死 width:100%，横屏 829 宽的容器会把元素拉成 829×203.4（比例 4.07），
+     object-fit:contain 再在里面缩出 361.6×203.4 的画面 —— 元素与画面不一致，
+     左右各 233.7px 黑边白占着。改成 auto + max-* 后，16:9 片源在 272 高的
+     容器里直接算成 483×272，元素盒子就是画面；黑边退化成 .video-wrap 的背景。 */
+  width: auto;
+  height: auto;
+  max-width: 100%;
   max-height: 100%;
+  object-fit: contain;
   display: block;
   background: #000;
 }
@@ -1486,6 +1522,7 @@ html {
 }
 
 .vc-btn {
+  position: relative;
   width: 38px;
   height: 38px;
   flex-shrink: 0;
@@ -1498,6 +1535,16 @@ html {
   cursor: pointer;
   padding: 0;
   transition: background .15s;
+}
+/* 触摸目标 44px：视觉仍是 38px 的圆钮，但命中区往外扩 3px。
+   38px 在手机上偏小（实测点偏就落空），又不能在竖屏把 5 个按钮撑到 44——
+   390 宽减去两侧内边距只有 366，44×5 + 时间 + 倍速会挤爆这一行。
+   横屏空间够，那里直接改真尺寸（见 landscape 段）。 */
+.vc-btn::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
 }
 .vc-btn svg { width: 22px; height: 22px; }
 .vc-btn:active { background: rgba(255,255,255,.16); }
@@ -1516,6 +1563,7 @@ html {
 
 /* 倍速 */
 .vc-rate {
+  position: relative;
   min-width: 44px;
   height: 34px;
   padding: 0 8px;
@@ -1526,6 +1574,13 @@ html {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+}
+/* 同上：34 高的胶囊用伪元素把命中区补到 44 */
+.vc-rate::after {
+  content: '';
+  position: absolute;
+  inset: -5px 0;
+  border-radius: 8px;
 }
 
 /* 中央大播放按钮（暂停时显示） */
@@ -4268,6 +4323,25 @@ html {
       if (layoutRaf) { cancelAnimationFrame(layoutRaf); layoutRaf = 0; }
     };
 
+    /* 视口/方向变化后再量一次。
+       ResizeObserver 一般也会触发，但它只认元素盒子：横竖屏切换、地址栏收起、
+       播放页里 meta 高度变化（内容加载 / 展开收起）时，上一帧排的 rAF 可能已经
+       跑完，补一发显式的，保证 --video-* 不留在旧值上。 */
+    var onViewportChange = function () {
+      layout();
+      // iOS/部分安卓要等 orientationchange 之后视口尺寸才定下来，再补一发
+      //（layout() 内部 rAF 合并，重复调用无副作用）
+      setTimeout(function () {
+        if (video.isConnected) layout();
+      }, 260);
+    };
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('orientationchange', onViewportChange);
+    video._vcRemoveViewport = function () {
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('orientationchange', onViewportChange);
+    };
+
     /* ---------- 统一时间提示（进度条拖动 / 画面横滑共用） ----------
        同一套样式、同一句文案「目标 12:34（+23s）」，
        只是停靠位置不同：拖动贴轨道上方，横滑浮在画面上方。 */
@@ -5919,6 +5993,10 @@ html {
     if (video._vcCancelLayout) {
       try { video._vcCancelLayout(); } catch (e) { /* 忽略 */ }
       video._vcCancelLayout = null;
+    }
+    if (video._vcRemoveViewport) {
+      try { video._vcRemoveViewport(); } catch (e) { /* 忽略 */ }
+      video._vcRemoveViewport = null;
     }
 
     try {
