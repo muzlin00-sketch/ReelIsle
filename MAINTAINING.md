@@ -79,12 +79,11 @@ Jvedio-open/
 │  └─ packages/               # NuGet 还原产物（git 忽略）
 ├─ 项目文档/                  # 总览、踩坑、设计规范、部署、模块与维护文档
 ├─ docs/images/               # README 用截图
-└─ release/                   # 上次打包的便携版 zip 与安装包 exe（历史产物）
+└─ release/                   # 当前已发布的便携版 zip 与安装版 exe
 ```
 
-> `release/` 里的 `Jvedio-5.4-portable-win-x64.zip` 与其内旧 exe、`Jvedio-5.4-setup-win-x64.exe` 都是**上次构建留下的历史产物**，
-> 不代表当前源码或最近一次正式部署；重新打包前不含最新 AV1/等待/预算改动，也不能拿旧 zip 内 exe 当最终 Release。
-> 本地正式运行用的是独立部署的 Release，指纹、验收与边界见[项目文档/部署.md](项目文档/部署.md)。
+> `release/Jvedio-5.4-portable-win-x64.zip` 由 `scripts/repack-release.ps1` 从当前 `bin\Release` 重新打包，`Jvedio-5.4-setup-win-x64.exe` 由 `scripts/build-installer.ps1` 以该 zip 为输入构建；当前两文件即已发布的 Release v5.4.0 同名附件。
+> 以后重打/重编译时，需提交并推送 `release/` 两文件、替换 GitHub Release v5.4.0 的同名附件（不另升 tag），并把 zip/setup 大小、SHA-256、包内关键哈希及验收记录更新到[项目文档/部署.md](项目文档/部署.md)的部署/发布快照。
 
 ## 维护边界建议
 
