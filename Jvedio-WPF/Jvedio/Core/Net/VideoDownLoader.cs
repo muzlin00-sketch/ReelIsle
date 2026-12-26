@@ -189,13 +189,43 @@ namespace Jvedio.Core.Net
         public async Task<byte[]> DownloadImage(string url, RequestHeader header, Action<string> onError = null)
         {
             try {
-                HttpResult httpResult = await HttpHelper.AsyncDownLoadFile(url, header);
+                HttpResult httpResult = await HttpHelper.AsyncDownLoadFile(url, BuildImageRequestHeader(url, header));
                 return httpResult.FileByte;
-            } catch (WebException ex) {
+            } catch (Exception ex) {
+                // 图片只是附属资源：下载失败（403 / 超时 / 防盗链）记一条错误就够，
+                // 不能让它冒泡打断「信息已入库」的流程。
                 onError?.Invoke(ex.Message);
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// 构造图片请求头：在调用方 header 的副本上补一个 Referer。
+        /// <para>
+        /// 图片站普遍有防盗链，缺 Referer 直接 403（JavBus 的封面就是：
+        /// 不带 Referer 返回 403 / 4546 字节，带上站点根地址返回 200 / 155KB）。
+        /// 这里用「图片所在站点的根地址」当 Referer，不改动调用方传进来的 header。
+        /// </para>
+        /// </summary>
+        private static RequestHeader BuildImageRequestHeader(string url, RequestHeader header)
+        {
+            RequestHeader result = new RequestHeader() {
+                Method = header != null ? header.Method : System.Net.Http.HttpMethod.Get,
+                AllowAutoRedirect = header == null || header.AllowAutoRedirect,
+                TimeOut = header != null ? header.TimeOut : RequestHeader.DEFAULT_TIMEOUT,
+                WebProxy = header != null ? header.WebProxy : null,
+                RequestBody = header != null ? header.RequestBody : null,
+                Headers = header != null && header.Headers != null
+                    ? new Dictionary<string, string>(header.Headers)
+                    : new Dictionary<string, string>(),
+            };
+
+            bool hasReferer = result.Headers.Keys.Any(k => string.Equals(k, "Referer", StringComparison.OrdinalIgnoreCase));
+            if (!hasReferer && Uri.TryCreate(url, UriKind.Absolute, out Uri uri))
+                result.Headers["Referer"] = uri.Scheme + "://" + uri.Authority + "/";
+
+            return result;
         }
 
         public void Stop()

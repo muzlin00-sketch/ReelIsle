@@ -820,6 +820,7 @@ namespace Jvedio
 
         private void Window_Closed(object sender, EventArgs e)
         {
+            Logger.Info("main window closed -> shutdown");
             StopAllTask();
             App.Current.Shutdown();
         }

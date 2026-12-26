@@ -662,6 +662,79 @@ namespace Jvedio.Entity
             return Jvedio.Common.FileHelper.TryGetFullPath(bigImagePath);
         }
 
+        /// <summary>
+        /// 解析已存在的官方刮削封面：优先选择 <paramref name="preferredType"/> 指定的角色，
+        /// 缺失时退回另一种已存在的官方角色；两者都不存在时返回空串。
+        /// <para>
+        /// Small（竖版卡片小图）与 Big（横版海报大图）是不同的官方图角色，并非同一张图的尺寸变体；
+        /// 这里只选择磁盘上已有的官方图，不裁剪、不缩放，也不触发截图或视频抽帧。
+        /// </para>
+        /// </summary>
+        /// <param name="preferredType">期望的官方图角色，仅支持 <see cref="ImageType.Small"/> 或 <see cref="ImageType.Big"/>。</param>
+        /// <returns>实际命中的官方图完整路径；两种都不存在时返回空串。</returns>
+        public string GetCoverImage(ImageType preferredType)
+        {
+            string version;
+            return GetCoverImage(preferredType, out version);
+        }
+
+        /// <summary>
+        /// 解析已存在的官方封面，并同时返回实际命中文件的缓存版本，供 URL 的 <c>?v=</c> 使用。
+        /// <para>Small 与 Big 的取舍规则同 <see cref="GetCoverImage(ImageType)"/>。</para>
+        /// </summary>
+        /// <param name="preferredType">期望的官方图角色，仅支持 <see cref="ImageType.Small"/> 或 <see cref="ImageType.Big"/>。</param>
+        /// <param name="version">
+        /// 实际命中文件的 <c>LastWriteTimeUtc.Ticks</c>（固定区域十进制字符串）；
+        /// 没有官方图或读取时间失败时为 <c>"0"</c>。
+        /// </param>
+        /// <returns>实际命中的官方图完整路径；两种都不存在时返回空串。</returns>
+        public string GetCoverImage(ImageType preferredType, out string version)
+        {
+            if (preferredType != ImageType.Small && preferredType != ImageType.Big) {
+                version = "0";
+                return string.Empty;
+            }
+
+            string filePath = TryResolveOfficialImage(preferredType);
+            if (string.IsNullOrEmpty(filePath))
+                filePath = TryResolveOfficialImage(preferredType == ImageType.Small ? ImageType.Big : ImageType.Small);
+
+            version = GetOfficialCoverVersion(filePath);
+            return filePath;
+        }
+
+        private string TryResolveOfficialImage(ImageType imageType)
+        {
+            try {
+                string path;
+                if (imageType == ImageType.Small)
+                    path = GetSmallImage();
+                else if (imageType == ImageType.Big)
+                    path = GetBigImage();
+                else
+                    path = string.Empty;
+                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                    return string.Empty;
+                return path;
+            } catch {
+                // 路径配置或文件状态异常都按该官方图缺失处理，由调用方决定继续找另一官方图或走兜底
+                return string.Empty;
+            }
+        }
+
+        private static string GetOfficialCoverVersion(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath))
+                return "0";
+            try {
+                if (!File.Exists(filePath))
+                    return "0";
+                return File.GetLastWriteTimeUtc(filePath).Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            } catch {
+                return "0";
+            }
+        }
+
         public string GetExtraImage()
         {
             string imagePath = GetImagePath(ImageType.Preview);

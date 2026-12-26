@@ -62,6 +62,13 @@ namespace Jvedio.Core.Lan
         public string RemoteEndPoint { get; set; }
 
         /// <summary>
+        /// 请求级取消信号（默认 None，不影响其它接口/长连接）。
+        /// HLS 等长等待请求由 LanServer 写入：TCP 客户端断开或服务停机时触发，
+        /// 用来撤销当前等待/共享转码；不是请求解析的一部分。
+        /// </summary>
+        public CancellationToken Aborted { get; set; } = CancellationToken.None;
+
+        /// <summary>
         /// 从网络流读取并解析一个 HTTP 请求。
         /// </summary>
         /// <returns>解析失败（连接断开/格式非法）时返回 null</returns>

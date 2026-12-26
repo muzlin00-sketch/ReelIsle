@@ -192,7 +192,14 @@ namespace Jvedio.Core.Net
                     Logger.Info($"{LangManager.GetValueByKey("SkipDownloadImage")} {saveFileName}");
                 }
             } else {
-                Logger.Error("sync thumbnail image url is empty");
+                // SmallImageUrl 为空不代表没有封面：现有大图会作为列表卡片封面，不记为图片错误，
+                // 也不从大图裁剪/缩放生成 Small（Small 与 Big 是不同角色）。
+                object big = GetInfoFromExist("BigImageUrl", video, dict);
+                string bigImageUrl = big != null ? big.ToString() : string.Empty;
+                if (!string.IsNullOrEmpty(bigImageUrl))
+                    Logger.Info("未提供独立的竖版缩略图，跳过缩略图下载；列表封面由官方图解析器选择");
+                else
+                    Logger.Error("sync thumbnail image url is empty");
             }
             return false;
         }

@@ -148,6 +148,7 @@ namespace Jvedio
 
         protected override void OnExit(ExitEventArgs e)
         {
+            Logger.Info($"exit: code={e.ApplicationExitCode}");
             ConfigManager.SaveAll();
 
             Logger.Info(Environment.NewLine);

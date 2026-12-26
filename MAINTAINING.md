@@ -48,7 +48,7 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 上游仓库 clone 下来**无法直接编译**，本副本修复了以下 5 处：
 
 1. **`Lib\` 目录不存在** —— `Jvedio.csproj` 中 `MediaInfoNET.dll`、`PInvoke.dll`、`QueryEngine.dll`、`UsnOperation.dll` 四个引用的 `HintPath` 写作 `Lib\...`，但这 4 个文件实际都在 `Reference\` 下。已改为 `Reference\...`。
-2. **PreBuildEvent 硬编码作者本机路径** —— 原内容包含 `XCOPY "D:\SuperStudio\Newtonsoft.Json\..."`、`D:\SuperStudio\SuperUtils\...`、`D:\SuperStudio\SuperControls\...`。这些目录只存在于原作者机器上，XCOPY 失败导致构建中断。已删除，因为 `Reference\` 中已提供对应 DLL。
+2. **PreBuildEvent 硬编码作者本机路径** —— 原内容包含 `XCOPY "<作者目录>\SuperStudio\Newtonsoft.Json\..."`、`<作者目录>\SuperStudio\SuperUtils\...`、`<作者目录>\SuperStudio\SuperControls\...`。这些目录只存在于原作者机器上，XCOPY 失败导致构建中断。已删除，因为 `Reference\` 中已提供对应 DLL。
 3. **`CommonNet.dll` 引用指向已删除的仓库** —— 原为 `..\..\..\Jvedio-Crawler\Common\bin\Debug\CommonNet.dll`，而 `hitchao/Jvedio-Crawler` 仓库已 404。已改为 `Reference\CommonNet.dll`（该文件在仓库中有提交）。
 4. **`mkdir` 非幂等导致 PostBuildEvent 失败** —— 目录已存在时 `mkdir` 返回非零退出码，中断构建。已改为 `if not exist ... mkdir ...`。
 5. **语言版本过低** —— 系统 MSBuild 默认调用 C# 5.0 编译器，全项目 100+ 处 `$""` 插值语法直接报 CS1056。已接入 Roslyn 并设 `LangVersion=7.3`。
@@ -64,11 +64,14 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 ```
 Jvedio-open/
 ├─ build.ps1                  # 一键构建（SuperUtils → Core → 主程序）
-├─ scripts/repack-release.ps1 # 用构建产物重打便携版发布包
+├─ scripts/
+│  ├─ repack-release.ps1      # 用构建产物重打便携版 zip
+│  ├─ build-installer.ps1     # 由便携版 zip 生成安装版 exe
+│  └─ ...                     # 检查、部署、安装包等脚本
 ├─ _buildtools/               # nuget.exe 与各类缓存（可删除，脚本会重建，git 忽略）
 ├─ plugins/crawlers/          # 自带的四个番号插件（上游二进制，原样分发）
 ├─ Jvedio-WPF/                # 唯一在维护的子项目
-│  ├─ Jvedio/                 # 主程序：191 个 .cs，约 26,500 行；35 个 .xaml
+│  ├─ Jvedio/                 # 主程序：WPF 界面、业务与内嵌资源
 │  ├─ Jvedio.Core/            # 跨平台核心库（netstandard2.0，dotnet build）
 │  ├─ Jvedio.SuperUtils/      # 自建 SuperUtils.dll 源码
 │  ├─ Jvedio.Test/            # MSTest 测试（含 Appium UI 测试，依赖较重）
@@ -76,8 +79,12 @@ Jvedio-open/
 │  └─ packages/               # NuGet 还原产物（git 忽略）
 ├─ 项目文档/                  # 总览、踩坑、设计规范、部署、模块与维护文档
 ├─ docs/images/               # README 用截图
-└─ release/                   # 预编译的便携版发布包
+└─ release/                   # 上次打包的便携版 zip 与安装包 exe（历史产物）
 ```
+
+> `release/` 里的 `Jvedio-5.4-portable-win-x64.zip` 与其内旧 exe、`Jvedio-5.4-setup-win-x64.exe` 都是**上次构建留下的历史产物**，
+> 不代表当前源码或最近一次正式部署；重新打包前不含最新 AV1/等待/预算改动，也不能拿旧 zip 内 exe 当最终 Release。
+> 本地正式运行用的是独立部署的 Release，指纹、验收与边界见[项目文档/部署.md](项目文档/部署.md)。
 
 ## 维护边界建议
 
@@ -93,4 +100,4 @@ Jvedio-open/
 | 上游 119 个未关闭 issue 的主题分布 | [项目文档/维护/上游issue.md](项目文档/维护/上游issue.md) |
 | 闭源二进制还剩哪些、替换到哪一步 | [项目文档/闭源依赖替换.md](项目文档/闭源依赖替换.md) |
 | 刮削怎么配、插件机制 | [项目文档/刮削与插件.md](项目文档/刮削与插件.md)、[项目文档/modules/刮削.md](项目文档/modules/刮削.md) |
-| 构建、打包、发布 | [项目文档/部署.md](项目文档/部署.md)、`build.ps1`、`scripts/repack-release.ps1` |
+| 构建、打包、发布 | [项目文档/部署.md](项目文档/部署.md)、`build.ps1`、`scripts/repack-release.ps1`、`scripts/build-installer.ps1` |

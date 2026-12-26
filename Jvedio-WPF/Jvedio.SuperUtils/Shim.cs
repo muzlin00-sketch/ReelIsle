@@ -1,7 +1,8 @@
 // 自建 SuperUtils.dll（装配名 SuperUtils，版本 1.2.0.0，无强名称）。
-// 只实现闭源控件库 SuperControls.Style 实际引用的 26 个类型 / 58 个成员，
-// 用来顶替输出目录里那份闭源 SuperUtils.dll（简单名绑定，忽略版本号）。
-// 校验：_buildtools/probe_meta/refs.exe 枚举的成员必须全部能解析到。
+// 实现闭源 SuperUtils.dll 里消费者（SuperControls.Style.dll、Jvedio 自身、
+// plugins\crawlers\*.dll 等）实际引用到的类型 / 成员，用来顶替那份闭源二进制
+//（简单名绑定，忽略版本号）。签名一律照原版 Cecil 元数据逐字抄，语义照原版 IL。
+// 校验：_buildtools/probe_meta/check-superutils-api.ps1 必须报「缺失 0」。
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -17,6 +18,7 @@ using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -110,8 +112,18 @@ namespace SuperUtils.Common
         }
     }
 
+    /// <summary>
+    /// 字典 / 集合 / 字符串小工具。
+    /// <para>
+    /// 原版有 16 个公开成员，这里逐个按原版签名实现（签名取自 Cecil 读原版 DLL，
+    /// 语义参照原版 IL）。签名必须逐字一致，否则 CLR 绑定不上：
+    /// 例如 <c>GetInt/GetDouble/GetLong/GetString/GetBool</c> 在原版里都有 <c>T1,T2</c> 两个泛型参数
+    /// （<c>T2</c> 只用于字典值类型），写成单泛型就仍然 MissingMethodException。
+    /// </para>
+    /// </summary>
     public static class DataHelper
     {
+        /// <summary>泛型重载（历史遗留，保留不删）。</summary>
         public static bool ContainsKeys<T1, T2>(this Dictionary<T1, T2> dict, params T1[] keys)
         {
             if (dict == null || keys == null) return false;
@@ -119,6 +131,219 @@ namespace SuperUtils.Common
                 if (key == null || !dict.ContainsKey(key)) return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// 原版签名：<c>ContainsKeys(this Dictionary&lt;string, object&gt;, params string[])</c>。
+        /// 语义：字典为空 / keys 为空 <b>返回 false</b>；任一 key 不存在或值为 null 也返回 false。
+        /// </summary>
+        public static bool ContainsKeys(this Dictionary<string, object> dict, params string[] keys)
+        {
+            if (dict == null || dict.Count == 0 || keys == null || keys.Length == 0) return false;
+            foreach (string key in keys) {
+                if (!dict.ContainsKey(key) || dict[key] == null) return false;
+            }
+            return true;
+        }
+
+        public static T2 Get<T1, T2>(this Dictionary<T1, T2> dict, T1 key, T2 defaultValue)
+        {
+            if (key == null) return defaultValue;
+            return (dict != null && dict.ContainsKey(key)) ? dict[key] : defaultValue;
+        }
+
+        public static int GetInt<T1, T2>(this Dictionary<T1, T2> dict, T1 key, int defaultValue)
+        {
+            if (key == null) return defaultValue;
+            if (dict == null || !dict.ContainsKey(key)) return defaultValue;
+            int value;
+            return int.TryParse(ToText(dict[key]), out value) ? value : defaultValue;
+        }
+
+        public static double GetDouble<T1, T2>(this Dictionary<T1, T2> dict, T1 key, double defaultValue)
+        {
+            if (key == null) return defaultValue;
+            if (dict == null || !dict.ContainsKey(key)) return defaultValue;
+            double value;
+            return double.TryParse(ToText(dict[key]), out value) ? value : defaultValue;
+        }
+
+        public static long GetLong<T1, T2>(this Dictionary<T1, T2> dict, T1 key, long defaultValue)
+        {
+            if (key == null) return defaultValue;
+            if (dict == null || !dict.ContainsKey(key)) return defaultValue;
+            long value;
+            return long.TryParse(ToText(dict[key]), out value) ? value : defaultValue;
+        }
+
+        public static string GetString<T1, T2>(this Dictionary<T1, T2> dict, T1 key, string defaultValue)
+        {
+            if (key == null) return defaultValue;
+            if (dict == null || !dict.ContainsKey(key)) return defaultValue;
+            string value = ToText(dict[key]);
+            return value == null ? defaultValue : value;
+        }
+
+        public static bool GetBool<T1, T2>(this Dictionary<T1, T2> dict, T1 key, bool defaultValue)
+        {
+            if (key == null) return defaultValue;
+            if (dict == null || !dict.ContainsKey(key)) return defaultValue;
+            object value = dict[key];
+            return value is bool ? (bool)value : defaultValue;
+        }
+
+        /// <summary>把 <paramref name="to_remove"/> 里每个元素从 <paramref name="data"/> 里移除。</summary>
+        public static void RemoveMany<T>(this ICollection<T> data, ICollection<T> to_remove)
+        {
+            if (data == null || to_remove == null) return;
+            foreach (T item in to_remove) data.Remove(item);
+        }
+
+        /// <summary>读图片元数据查询值（无该项/转换失败给默认值）。</summary>
+        public static T GetQueryOrDefault<T>(this BitmapMetadata metadata, string query, T defaultValue)
+        {
+            if (metadata != null && metadata.ContainsQuery(query))
+                return (T)Convert.ChangeType(metadata.GetQuery(query), typeof(T));
+            return defaultValue;
+        }
+
+        /// <summary>
+        /// 给任务加超时（原版：<c>Task.WhenAny</c> + <c>Task.Delay</c>，
+        /// 参数为空分别抛 <see cref="ArgumentNullException"/> / <see cref="ArgumentOutOfRangeException"/>，
+        /// 超时抛 <see cref="TimeoutException"/>「Time Out!」）。
+        /// </summary>
+        public static async Task<TResult> TimeoutAfter<TResult>(this Task<TResult> task, TimeSpan timeout)
+        {
+            if (task == null) throw new ArgumentNullException("task");
+            if (timeout == TimeSpan.Zero) throw new ArgumentOutOfRangeException("timeout");
+            using (CancellationTokenSource timeoutCancellationTokenSource = new CancellationTokenSource()) {
+                Task completedTask = await Task.WhenAny(task, Task.Delay(timeout, timeoutCancellationTokenSource.Token));
+                if (completedTask == task) {
+                    timeoutCancellationTokenSource.Cancel();
+                    return await task;
+                }
+                throw new TimeoutException("Time Out!");
+            }
+        }
+
+        /// <summary>
+        /// 判断 <paramref name="dir"/> 与已有路径集合是否相交（按 IL 复刻）：
+        /// 集合或 dir 为空返回 false；遍历集合，第一个与 dir 互相包含的项，
+        /// 目录不同则返回 true，目录相同则返回「集合里的文件名（含扩展名，小写）是否等于 dir 的裸文件名」。
+        /// </summary>
+        public static bool IsIntersectWith(this ICollection<string> collections, string dir)
+        {
+            if (collections == null || collections.Count <= 0 || string.IsNullOrEmpty(dir)) return false;
+
+            List<string> names = collections.Select(item => Path.GetFileName(item).ToLower()).ToList();
+
+            string dirName;
+            string fileName;
+            try {
+                dirName = Path.GetDirectoryName(dir).ToLower();
+                fileName = Path.GetFileNameWithoutExtension(dir);
+            } catch (Exception) {
+                return false;
+            }
+            if (string.IsNullOrEmpty(dirName) || string.IsNullOrEmpty(fileName)) return false;
+
+            foreach (string item in collections) {
+                if (item.IndexOf(dir) < 0 && dir.IndexOf(item) < 0) continue;
+
+                string itemDirName;
+                try {
+                    itemDirName = Path.GetDirectoryName(item).ToLower();
+                } catch (Exception) {
+                    continue;
+                }
+                if (!string.Equals(dirName, itemDirName)) return true;
+                return names.Contains(fileName);
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 自然排序：把数字段用 '0'、非数字段用 '\uffff' 左填充到最长串长度后排序，
+        /// 再还原成原始字符串（按 IL 复刻）。
+        /// </summary>
+        public static IEnumerable<string> CustomSort(this IEnumerable<string> list)
+        {
+            if (list == null || list.Count() == 0) return new string[0];
+            try {
+                int maxLen = list.Select(s => s.Length).Max();
+                return list
+                    .Select(s => new {
+                        OrgStr = s,
+                        SortStr = Regex.Replace(
+                            s,
+                            @"(\d+)|(\D+)",
+                            m => m.Value.PadLeft(maxLen, char.IsDigit(m.Value[0]) ? '0' : '\uffff')),
+                    })
+                    .OrderBy(x => x.SortStr)
+                    .Select(x => x.OrgStr);
+            } catch (Exception) {
+                return new string[0];
+            }
+        }
+
+        /// <summary>
+        /// 返回任一子串首次出现的下标（忽略大小写），都没命中返回 -1。
+        /// 子串为空时：<paramref name="str"/> 也为空返回 0，否则跳过。
+        /// </summary>
+        public static int IndexOfAnyString(this string str, string[] parameter)
+        {
+            if (str == null || parameter == null || parameter.Length == 0) return -1;
+            foreach (string item in parameter) {
+                if (string.IsNullOrEmpty(item)) {
+                    if (string.IsNullOrEmpty(str)) return 0;
+                    continue;
+                }
+                int index = str.IndexOf(item, StringComparison.CurrentCultureIgnoreCase);
+                if (index >= 0) return index;
+            }
+            return -1;
+        }
+
+        /// <summary>把 <c>\uXXXX</c> 转义还原成字符（忽略大小写）。</summary>
+        public static string Unicode2String(string unicode)
+        {
+            if (string.IsNullOrEmpty(unicode)) return string.Empty;
+            try {
+                return Regex.Replace(
+                    unicode,
+                    @"\\u([0-9A-F]{4})",
+                    x => string.Empty + Convert.ToChar(Convert.ToUInt16(x.Result("$1"), 16)),
+                    RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            } catch (Exception) {
+                return string.Empty;
+            }
+        }
+
+        /// <summary>对象 → JSON → <c>Dictionary&lt;string, TValue&gt;</c>（失败返回 null）。</summary>
+        public static Dictionary<string, TValue> ToDictionary<TValue>(object obj)
+        {
+            return JsonUtils.TryDeserializeObject<Dictionary<string, TValue>>(JsonUtils.TrySerializeObject(obj));
+        }
+
+        /// <summary>取计数最大的键（空字典返回 null）。注意返回类型是 object，不是 T。</summary>
+        public static object TryGetMaxCountKey<T>(Dictionary<T, int> dict)
+        {
+            if (dict == null || dict.Count == 0) return null;
+            try {
+                return dict.FirstOrDefault(x => x.Value == dict.Values.Max()).Key;
+            } catch (Exception) {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 原版直接对值调 <c>ToString()</c>（值为 null 会 NRE）。这里改为 null 安全的取值，
+        /// 值不合法时统一落到调用方给的默认值，避免为同一份数据抛异常。
+        /// </summary>
+        private static string ToText<T>(T value)
+        {
+            object boxed = value;
+            return boxed == null ? null : boxed.ToString();
         }
     }
 
@@ -141,6 +366,26 @@ namespace SuperUtils.CustomEventArgs
         {
             Message = message;
         }
+    }
+}
+
+namespace SuperUtils.Values
+{
+    /// <summary>
+    /// 跨模块常量（原版是普通类，不是静态类）。
+    /// <para>
+    /// <c>Separator</c> 是 <c>const char</c> = U+0007（BEL），<c>SeparatorString</c> 是
+    /// <b>可变静态字段</b>（不是属性也不是常量）——刮削插件按 <c>ldsfld</c> 读它，
+    /// 写成属性/常量会 MissingFieldException。
+    /// </para>
+    /// </summary>
+    public class ConstValues
+    {
+        public const char Separator = '\u0007';
+
+        public static string SeparatorString = Separator.ToString();
+
+        public const string FILTER_JSON = "*.json|*.json";
     }
 }
 
@@ -317,6 +562,27 @@ namespace SuperUtils.IO
                 callBack?.Invoke(ex);
                 return false;
             }
+        }
+
+        /// <summary>
+        /// 原版签名：<c>TryOpenUrl(string, Action&lt;string&gt;)</c>。
+        /// 只有 http/https 的地址才真的打开；否则回调传 "not proper url"，异常时回调传异常消息，
+        /// 两种情况都返回 false（按原版 IL 复刻）。闭源控件库按这个签名调用。
+        /// </summary>
+        public static bool TryOpenUrl(string url, Action<string> callBack)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            try {
+                if (Uri.TryCreate(url, UriKind.Absolute, out Uri uri)
+                    && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)) {
+                    Process.Start(url);
+                    return true;
+                }
+                callBack?.Invoke("not proper url");
+            } catch (Exception ex) {
+                callBack?.Invoke(ex.Message);
+            }
+            return false;
         }
     }
 

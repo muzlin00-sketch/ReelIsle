@@ -1,15 +1,19 @@
 using Jvedio.Entity;
+using Jvedio.Core.Enums;
 using Jvedio.Entity.Dto;
 using Jvedio.Mapper;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -209,6 +213,10 @@ namespace Jvedio.Core.Lan
                 IsRunning = true;
                 LastError = null;
 
+                // 启动清理两级 PlaybackCache 遗留 .tmp/.part，并恢复/执行磁盘配额；失败完全忽略。
+                try { lock (_HlsDiskLock) { EnsureHlsDiskCacheInitializedLocked(); } } catch { }
+                try { lock (_FaststartLock) { EnsureFaststartCacheReadyLocked(); } } catch { }
+
                 Task.Run(() => AcceptLoop(_Cts.Token));
                 return true;
             } catch (Exception ex) {
@@ -292,6 +300,7 @@ namespace Jvedio.Core.Lan
             } catch {
                 // 停止过程中的异常不影响后续重新启动
             } finally {
+                try { StopFaststartWorker(); } catch { }
                 _Listener = null;
                 IsRunning = false;
                 _Warming = false;
@@ -559,13 +568,30 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                         // CORS 头只在同源时下发（跨域读取一律不给）
                         response.SetRequestOrigin(request);
 
-                        // 预热期：所有请求只回「正在启动」页。
-                        // 这里刻意绕开 Route：初始化完成前任何路由都可能摸数据库/配置表，
-                        // 而此刻它们还没就绪。
-                        if (_Warming)
-                            ServeWarming(response);
-                        else
-                            Route(request, response);
+                        // HLS 的等待/转码可能很长，单独监听本连接的 TCP 断开并传播取消。
+                        // 只对 /hls/ 启用，其它接口与 keep-alive 行为完全不变。
+                        CancellationTokenSource requestAbort = null;
+                        if (request.Path != null
+                            && request.Path.StartsWith("/hls/", StringComparison.Ordinal)) {
+                            CancellationToken serverToken = _Cts != null ? _Cts.Token : CancellationToken.None;
+                            requestAbort = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
+                            request.Aborted = requestAbort.Token;
+                            _ = Task.Run(() => WatchHlsClientDisconnectAsync(client, requestAbort));
+                        }
+                        try {
+                            // 预热期：所有请求只回「正在启动」页。
+                            // 这里刻意绕开 Route：初始化完成前任何路由都可能摸数据库/配置表，
+                            // 而此刻它们还没就绪。
+                            if (_Warming)
+                                ServeWarming(response);
+                            else
+                                Route(request, response);
+                        } finally {
+                            if (requestAbort != null) {
+                                try { requestAbort.Cancel(); } catch { }
+                                requestAbort.Dispose();
+                            }
+                        }
 
                         // 处理器一个字都没写：长连接下客户端会一直等响应头，直接关连接最安全
                         if (!response.HeadersWritten) {
@@ -654,6 +680,39 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
         }
 
         /// <summary>
+        /// 低开销检测本连接是否已断开：可读且 Available==0 表示收到 FIN/RST。
+        /// 仅在 HLS 请求等待期间由后台轮询，不消费任何请求字节。
+        /// </summary>
+        private static bool IsTcpClientDisconnected(TcpClient client)
+        {
+            try {
+                if (client == null || client.Client == null || !client.Client.Connected)
+                    return true;
+                return client.Client.Poll(0, SelectMode.SelectRead) && client.Client.Available == 0;
+            } catch {
+                return true;
+            }
+        }
+
+        private static async Task WatchHlsClientDisconnectAsync(TcpClient client, CancellationTokenSource requestAbort)
+        {
+            try {
+                while (!requestAbort.IsCancellationRequested) {
+                    if (IsTcpClientDisconnected(client)) {
+                        // 请求级取消：shared 转码只会在最后一个等待者离开时被取消。
+                        requestAbort.Cancel();
+                        return;
+                    }
+                    await Task.Delay(80, requestAbort.Token).ConfigureAwait(false);
+                }
+            } catch (OperationCanceledException) {
+            } catch (ObjectDisposedException) {
+            } catch {
+                // 取消监听失败不能影响请求本身
+            }
+        }
+
+        /// <summary>
         /// 投屏里会改变播放状态的动作，按写路径处理。
         /// <para>
         /// <c>/api/cast/devices</c>（搜设备）与 <c>/api/cast/status</c>（读进度）是只读查询，
@@ -721,6 +780,7 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
             // 之前漏在写路径外，一并纳入。
             bool isWritePath = path.StartsWith("/api/rate/")
                 || path.StartsWith("/api/watched/")
+                || path.StartsWith("/api/labels/")
                 || IsCastWritePath(path);
             if (isWritePath) {
                 if (!string.Equals(request.Method, "POST", StringComparison.OrdinalIgnoreCase)) {
@@ -779,6 +839,11 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
             if (!CheckAccess(request, response, path))
                 return;
 
+            if (path == "/api/hls/stats") {
+                WriteJson(response, BuildHlsStatsSnapshot());
+                return;
+            }
+
             if (path == "/api/libraries") {
                 WriteJson(response, HandleLibraries());
                 return;
@@ -801,6 +866,16 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
 
             if (path.StartsWith("/stream/")) {
                 HandleStream(request, response, path);
+                return;
+            }
+
+            if (path.StartsWith("/faststream/")) {
+                HandleFaststream(request, response, path);
+                return;
+            }
+
+            if (path.StartsWith("/hls/")) {
+                HandleHls(request, response, path);
                 return;
             }
 
@@ -831,6 +906,12 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
             // 标记已看（写操作）
             if (path.StartsWith("/api/watched/")) {
                 HandleWatched(request, response, path);
+                return;
+            }
+
+            // 自定义标签增删（写操作，只改 metadata_to_label）
+            if (path.StartsWith("/api/labels/")) {
+                HandleLabels(request, response, path);
                 return;
             }
 
@@ -943,6 +1024,119 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                 App.Logger?.Error($"LAN /api/watched 失败: {ex}");
                 try { WriteError(response, 500, ex.Message); } catch { }
             }
+        }
+
+        /// <summary>
+        /// POST /api/labels/add/{dataId}?name= 或 POST /api/labels/remove/{dataId}?name=
+        /// <para>
+        /// 只改桌面自定义标签表 <c>metadata_to_label</c>，与标签戳
+        /// <c>common_tagstamp</c>/<c>metadata_to_tagstamp</c> 无关，也不写 metadata.Label。
+        /// 增删均幂等：已存在再加、或本就不存在再删，都返回 200 且 Changed=false。
+        /// </para>
+        /// </summary>
+        private void HandleLabels(HttpRequest request, HttpResponse response, string path)
+        {
+            try {
+                string rest = path.Substring("/api/labels/".Length);
+                int slash = rest.IndexOf('/');
+                if (slash <= 0) {
+                    WriteError(response, 404, "Not Found");
+                    return;
+                }
+                string action = rest.Substring(0, slash);
+                string idPart = rest.Substring(slash + 1);
+                bool isAdd = string.Equals(action, "add", StringComparison.OrdinalIgnoreCase);
+                bool isRemove = string.Equals(action, "remove", StringComparison.OrdinalIgnoreCase);
+                if ((!isAdd && !isRemove) || idPart.IndexOf('/') >= 0) {
+                    WriteError(response, 404, "Not Found");
+                    return;
+                }
+
+                long dataId = ParseLong(idPart, 0);
+                if (dataId <= 0) {
+                    WriteError(response, 400, "invalid dataId");
+                    return;
+                }
+
+                // 名称是自由文本：trim 后校验空、长度与控制字符（含 U+0007 分隔符）。
+                string rawName = GetQuery(request, "name");
+                string name = rawName == null ? string.Empty : rawName.Trim();
+                if (name.Length == 0) {
+                    WriteError(response, 400, "label name is required");
+                    return;
+                }
+                if (name.Length > 200) {
+                    WriteError(response, 400, "label name too long");
+                    return;
+                }
+                foreach (char ch in name) {
+                    if (char.IsControl(ch)) {
+                        WriteError(response, 400, "label name contains control characters");
+                        return;
+                    }
+                }
+
+                var mapper = MapperManager.videoMapper;
+                if (mapper == null) {
+                    WriteError(response, 500, "mapper unavailable");
+                    return;
+                }
+                if (!VideoExists(mapper, dataId)) {
+                    WriteError(response, 404, "video not found");
+                    return;
+                }
+
+                string literal = SqlStringLiteral(name);
+                int affected;
+                if (isAdd) {
+                    // unique(DataID,LabelName) + insert or ignore 保证并发/重复提交幂等
+                    affected = mapper.ExecuteNonQuery(
+                        $"insert or ignore into metadata_to_label(DataID, LabelName) values ({dataId}, {literal})");
+                } else {
+                    affected = mapper.ExecuteNonQuery(
+                        $"delete from metadata_to_label where DataID={dataId} and LabelName={literal}");
+                }
+                bool changed = affected > 0;
+                List<string> labels = ReadLabels(mapper, dataId);
+
+                if (changed) {
+                    App.Logger?.Info(isAdd
+                        ? $"自定义标签已添加：DataID={dataId} Label={name}"
+                        : $"自定义标签已移除：DataID={dataId} Label={name}");
+                }
+                WriteJson(response, new { ok = true, DataID = dataId, Labels = labels, Changed = changed });
+            } catch (Exception ex) {
+                App.Logger?.Error($"LAN /api/labels 失败: {ex}");
+                try { WriteError(response, 500, "failed to update labels"); } catch { }
+            }
+        }
+
+        /// <summary>目标必须是真实存在的视频（metadata.DataType=0）。</summary>
+        private static bool VideoExists(Jvedio.Mapper.VideoMapper mapper, long dataId)
+        {
+            var rows = mapper.Select(
+                "select metadata.DataID from metadata_video " +
+                "join metadata on metadata.DataID=metadata_video.DataID " +
+                $"where metadata.DataID={dataId} and metadata.DataType=0 limit 1");
+            return rows != null && rows.Count > 0;
+        }
+
+        /// <summary>
+        /// 读取当前完整自定义标签。SQL 与 VideoMapper.SelectFields 的 Label 子查询同形，
+        /// 经 SplitValues 后与列表/详情 DTO 的顺序和口径一致。
+        /// </summary>
+        private List<string> ReadLabels(Jvedio.Mapper.VideoMapper mapper, long dataId)
+        {
+            string sep = Jvedio.Common.ConstValues.Separator.ToString();
+            var rows = mapper.Select(
+                "select (select group_concat(LabelName,'" + sep + "') from metadata_to_label " +
+                "where metadata_to_label.DataID=metadata.DataID) as Label " +
+                $"from metadata where metadata.DataID={dataId}");
+            if (rows == null || rows.Count == 0)
+                return new List<string>();
+            object value;
+            rows[0].TryGetValue("Label", out value);
+            return SplitValues(value == null ? null : Convert.ToString(value));
         }
 
         #endregion
@@ -1187,20 +1381,90 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
         }
 
         /// <summary>
-        /// 取客户端 IP（去掉端口）。
-        /// 限速要按 IP 统计，因为端口每次连接都会变。
+        /// 取客户端 IP（规范化 IPv4/IPv6，不带端口），用于登录失败限速。
+        /// <para>
+        /// 公网经 HK Nginx 只回环连回本服务，所有 socket 地址都会是 127.0.0.1/::1；
+        /// 仅此时信任 Nginx 已覆盖的 <c>X-Real-IP</c>（绝不读 X-Forwarded-For），并用
+        /// IPAddress.TryParse 校验后返回规范化地址。非 loopback 的局域网直连一律用
+        /// socket 源 IP，伪造 X-Real-IP 无效，避免绕过按真实来源独立计数。
+        /// </para>
         /// </summary>
         private static string GetClientIp(HttpRequest request)
         {
             try {
+                if (request == null)
+                    return "?";
                 string ep = request.RemoteEndPoint;
                 if (string.IsNullOrEmpty(ep))
                     return "?";
+
+                IPAddress socketIp = ParseSocketAddress(ep);
+                if (socketIp != null && socketIp.IsIPv4MappedToIPv6)
+                    socketIp = socketIp.MapToIPv4();
+
+                if (socketIp != null && IPAddress.IsLoopback(socketIp)) {
+                    string realIp;
+                    if (request.Headers != null
+                        && request.Headers.TryGetValue("X-Real-IP", out realIp)) {
+                        string normalized;
+                        if (TryNormalizeClientIp(realIp, out normalized))
+                            return normalized;
+                    }
+                }
+                if (socketIp != null)
+                    return socketIp.ToString();
+
+                // 非正常端点格式的兜底，保持旧行为（去掉末尾 :port）
                 int idx = ep.LastIndexOf(':');
                 return idx > 0 ? ep.Substring(0, idx) : ep;
             } catch {
                 return "?";
             }
+        }
+
+        /// <summary>解析 HttpRequest.RemoteEndPoint 里的源 IP，支持 IPv4、[IPv6]:port 与裸 IPv6。</summary>
+        private static IPAddress ParseSocketAddress(string endpoint)
+        {
+            if (string.IsNullOrWhiteSpace(endpoint))
+                return null;
+            string ep = endpoint.Trim();
+            IPAddress ip;
+            if (IPAddress.TryParse(ep, out ip))
+                return ip;
+            if (ep[0] == '[') {
+                int close = ep.IndexOf(']');
+                if (close > 1 && IPAddress.TryParse(ep.Substring(1, close - 1), out ip))
+                    return ip;
+            }
+            int idx = ep.LastIndexOf(':');
+            if (idx > 0 && ep.IndexOf(':') == idx) {
+                if (IPAddress.TryParse(ep.Substring(0, idx), out ip))
+                    return ip;
+            }
+            return null;
+        }
+
+        /// <summary>校验并规范化 X-Real-IP；拒绝带 zone/scope 的地址与非法文本。</summary>
+        private static bool TryNormalizeClientIp(string raw, out string normalized)
+        {
+            normalized = null;
+            if (string.IsNullOrWhiteSpace(raw))
+                return false;
+            IPAddress ip;
+            if (!IPAddress.TryParse(raw.Trim(), out ip))
+                return false;
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6) {
+                try {
+                    if (ip.ScopeId != 0)
+                        return false;
+                } catch {
+                    return false;
+                }
+                if (ip.IsIPv4MappedToIPv6)
+                    ip = ip.MapToIPv4();
+            }
+            normalized = ip.ToString();
+            return true;
         }
 
         #endregion
@@ -2469,6 +2733,10 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                     $" where metadata.DataType=0 and metadata.Path is not null and metadata.Path != ''{dbWhere}",
                     200);
 
+                // 桌面自定义标签（metadata_to_label）：按库、只统计关联到 videos(DataType=0) 的标签；
+                // 全量返回不截断（标签数远小于 TopValues 的常规上限，不设 30/40 截断）。
+                data["labels"] = LabelFilterValues(mapper, dbId);
+
                 // 分类：Genre 是无分隔符拼接文本，只能整体统计
                 data["genres"] = TopValues(mapper,
                     "select metadata.Genre from metadata" +
@@ -2536,6 +2804,40 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                 }
             } catch (Exception ex) {
                 App.Logger?.Error($"TopValues 失败: {ex.Message}");
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// 自定义标签筛选值：按库统计、只算实际关联到 videos（DataType=0）的标签；
+        /// 全量返回（不截断），计数按影片去重，别名与 Video.Label 的 trim 口径一致。
+        /// </summary>
+        private List<object> LabelFilterValues(Jvedio.Mapper.VideoMapper mapper, long dbId)
+        {
+            var list = new List<object>();
+            try {
+                string dbWhere = dbId > 0 ? $" and metadata.DBId={dbId}" : string.Empty;
+                string sql =
+                    "select trim(mtl.LabelName) as LabelName, count(distinct mtl.DataID) as C " +
+                    "from metadata_to_label mtl " +
+                    "join metadata on metadata.DataID=mtl.DataID " +
+                    "where metadata.DataType=0 and mtl.LabelName is not null and trim(mtl.LabelName) != ''" +
+                    dbWhere + " group by trim(mtl.LabelName) order by C desc, LabelName asc";
+                var rows = mapper.Select(sql);
+                if (rows == null)
+                    return list;
+
+                foreach (var row in rows) {
+                    object nameVal, countVal;
+                    row.TryGetValue("LabelName", out nameVal);
+                    row.TryGetValue("C", out countVal);
+                    string name = nameVal == null ? null : Convert.ToString(nameVal);
+                    if (string.IsNullOrWhiteSpace(name))
+                        continue;
+                    list.Add(new { Name = name, Count = countVal == null ? 0 : Convert.ToInt32(countVal) });
+                }
+            } catch (Exception ex) {
+                App.Logger?.Error($"自定义标签筛选统计失败: {ex.Message}");
             }
             return list;
         }
@@ -2737,6 +3039,11 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                 if (vals.Length > 0)
                     filters[field] = vals;
             }
+            // 自定义标签是自由文本（可含逗号/单引号）：前端每个选中值发一个 labels 参数，
+            // 并用 labelsExact=1 标记不做逗号切分；直接调用 API 仍兼容逗号分隔。
+            string[] labelVals = GetLabelFilterValues(request);
+            if (labelVals.Length > 0)
+                filters["labels"] = labelVals;
 
             List<Video> videos;
             long total;
@@ -2795,7 +3102,34 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                 return;
             }
 
-            WriteJson(response, ToDetail(video));
+            VideoDetailDto detail = ToDetail(video);
+            // 播放档位只是附加信息：探测失败或 ffprobe 缺失时 Playback=null，原画 StreamUrl 不受影响。
+            // DTO 文件不在本轮写域：先用原 DTO 序列化为 JObject，再把 Playback 替换为带
+            // Codec/Tier/FallbackKey 的匿名 DTO（H264 原字段/Key/Label/尺寸/码率保持完全不变）。
+            JToken playbackJson = null;
+            try {
+                if (!string.IsNullOrEmpty(video.Path) && File.Exists(video.Path)) {
+                    HlsProbeResult probe = GetHlsProbe(dataId, video.Path);
+                    playbackJson = BuildHlsPlaybackDto(dataId, probe);
+                }
+            } catch (Exception ex) {
+                playbackJson = null;
+                App.Logger?.Warn($"LAN 播放档位探测失败 DataID={dataId}: {ex.Message}");
+            }
+            // faststart 缓存 ready 且 manifest 与源匹配：详情给独立路由，同一播放 URL 不在字节流中切换容器；
+            // 未 ready 仍给原 /stream（首次只登记候选，后台等原始流空闲后低优先级生成）。
+            try {
+                if (!string.IsNullOrEmpty(video.Path) && File.Exists(video.Path)) {
+                    string fastRoute;
+                    if (TryGetFaststartRoute(dataId, video.Path, out fastRoute))
+                        detail.StreamUrl = fastRoute;
+                    else
+                        RegisterFaststartCandidate(dataId, video.Path);
+                }
+            } catch { }
+            JObject detailJson = JObject.FromObject(detail);
+            detailJson["Playback"] = playbackJson != null ? playbackJson : JValue.CreateNull();
+            WriteJson(response, detailJson);
         }
 
         /// <summary>
@@ -3289,8 +3623,12 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                     long dataId = ParseLong(key, 0);
                     var video = MapperManager.videoMapper?.SelectVideoByID(dataId);
                     if (video != null) {
+                        // small / big 只复用已刮削的官方图（Small、Big 是不同构图角色，缺一种时取另一种）；
+                        // 两种都不存在才落到下方视频抽帧兜底，其它未知 kind 维持原有行为。
                         if (kind == "big")
-                            filePath = video.GetBigImage();
+                            filePath = video.GetCoverImage(ImageType.Big);
+                        else if (kind == "small")
+                            filePath = video.GetCoverImage(ImageType.Small);
                         else if (kind == "preview")
                             filePath = video.GetScreenShot();
                         else
@@ -3408,9 +3746,16 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                 return;
             }
 
-            response.WriteFileRange(video.Path,
-                request.Headers.ContainsKey("Range") ? request.Headers["Range"] : null,
-                GetContentType(video.Path));
+            // 只登记候选，不在原始流请求里做复制/转码；活跃原始流结束后空闲阈值满足才由后台 worker 处理。
+            RegisterFaststartCandidate(dataId, video.Path);
+            EnterFaststartRawStream();
+            try {
+                response.WriteFileRange(video.Path,
+                    request.Headers.ContainsKey("Range") ? request.Headers["Range"] : null,
+                    GetContentType(video.Path));
+            } finally {
+                LeaveFaststartRawStream();
+            }
         }
 
         #endregion
@@ -3445,9 +3790,13 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                 // 短片没有识别码、Title 也是空的（实测 872 条全是这种情况），
                 // 文件名是唯一能标识它的信息。只搜 Title/VID 的话，
                 // 短片库输入任何关键词都搜不到东西。
+                // 自定义标签同属可搜文本（metadata_to_label），与桌面标签语义一致。
                 where.Add($"(metadata.Title like '%{kw}%'" +
                           $" or metadata_video.VID like '%{kw}%'" +
-                          $" or metadata.Path like '%{kw}%')");
+                          $" or metadata.Path like '%{kw}%'" +
+                          " or exists (select 1 from metadata_to_label kwlabel" +
+                          " where kwlabel.DataID=metadata.DataID" +
+                          $" and kwlabel.LabelName like '%{kw}%'))");
             }
 
             // 特殊视图：收藏 / 最近播放（与桌面端语义一致）
@@ -3634,10 +3983,45 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                            "join actor_info ai on ai.ActorID=mta.ActorID " +
                            $"where ai.ActorName in ({inList}))";
 
+                case "labels":
+                    // 桌面自定义标签（metadata_to_label）；与标签戳无关。
+                    // 多值 OR 由 in 表达，与其它维度之间由外层 AND 表达。
+                    return "metadata.DataID in (select mtl.DataID from metadata_to_label mtl " +
+                           $"where trim(mtl.LabelName) in ({inList}))";
+
                 default:
                     // 未知字段一律忽略，不拼进 SQL
                     return null;
             }
+        }
+
+        /// <summary>
+        /// 解析 labels 查询参数。标签名是自由文本（允许逗号/单引号）：
+        /// 前端每个选中值发一个重复的 labels 参数并带 labelsExact=1，逐值精确匹配；
+        /// 直接调用 API 时单个值仍按既有约定用逗号分隔多值。
+        /// </summary>
+        private static string[] GetLabelFilterValues(HttpRequest request)
+        {
+            var values = new List<string>();
+            string rawQuery = request.RawQuery ?? string.Empty;
+            foreach (string pair in rawQuery.Split(new[] { '&' }, StringSplitOptions.RemoveEmptyEntries)) {
+                int eq = pair.IndexOf('=');
+                string key = Uri.UnescapeDataString(eq < 0 ? pair : pair.Substring(0, eq));
+                if (!string.Equals(key, "labels", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                string value = eq < 0 ? string.Empty : Uri.UnescapeDataString(pair.Substring(eq + 1));
+                if (!string.IsNullOrWhiteSpace(value))
+                    values.Add(value.Trim());
+            }
+            if (values.Count == 0)
+                return new string[0];
+
+            bool exact = string.Equals(GetQuery(request, "labelsExact"), "1", StringComparison.Ordinal);
+            if (exact || values.Count > 1)
+                return values.Distinct().ToArray();
+
+            return values[0].Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(v => v.Trim()).Where(v => v.Length > 0).ToArray();
         }
 
         /// <summary>
@@ -3719,6 +4103,13 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
 
         private VideoSummaryDto ToSummary(Video v)
         {
+            // URL 版本与实际端点解析到的官方封面一致：例如仅有 Big 时，small 端点回退到 Big，
+            // 两个 URL 都取该 Big 文件的版本。官方图新增或变更后 URL 改变，替换浏览器里旧的视频帧缓存。
+            string smallCoverVersion;
+            string bigCoverVersion;
+            v.GetCoverImage(ImageType.Small, out smallCoverVersion);
+            v.GetCoverImage(ImageType.Big, out bigCoverVersion);
+
             var dto = new VideoSummaryDto {
                 DataID = v.DataID,
                 DBId = v.DBId,
@@ -3745,12 +4136,14 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                 FileName = GetDisplayFileName(v.Path),
                 // 分类文件夹（磁盘目录名）：用户的真实分类，库里没有字段，从路径现取
                 Folder = FolderOf(v.Path),
-                SmallImageUrl = $"/image/small/{v.DataID}",
-                BigImageUrl = $"/image/big/{v.DataID}"
+                SmallImageUrl = $"/image/small/{v.DataID}?v={smallCoverVersion}",
+                BigImageUrl = $"/image/big/{v.DataID}?v={bigCoverVersion}"
             };
 
             dto.Genres = SplitValues(v.Genre);
             dto.Actors = SplitValues(v.ActorNames);
+            // 桌面自定义标签（metadata_to_label），与下方标签戳 Tags 来源不同，不能合并。
+            dto.Labels = SplitValues(v.Label);
 
             if (!string.IsNullOrEmpty(v.TagIDs)) {
                 foreach (string tagId in v.TagIDs.Split(',')) {
@@ -3791,6 +4184,7 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                 SmallImageUrl = s.SmallImageUrl,
                 BigImageUrl = s.BigImageUrl,
                 Tags = s.Tags,
+                Labels = s.Labels,
                 Genres = s.Genres,
                 Actors = s.Actors,
 
@@ -3960,6 +4354,3689 @@ b{color:#e8eaed;font-variant-numeric:tabular-nums}
                     list.Add(t);
             }
             return list;
+        }
+
+        #endregion
+
+        #region 原画之外：按需 HLS 转码
+
+        // 原画 /stream/{dataId} 始终直读源文件。本区域只服务可选的降码率/兼容 H.264 档位：
+        // 播放列表按源时长生成固定 4 秒段；每段被请求时单独从源时间点转码到内存，不落盘。
+        private const double HlsSegmentSeconds = 4.0;
+        private const double HlsTimestampLeadSeconds = 0.5;
+        private const int HlsMaxSegments = 21600;          // 24 小时，防止异常时长拖垮清单/句柄
+        private const int HlsMaxOutputBytes = 32 * 1024 * 1024;
+        // 机械硬盘冷唤醒/随机寻道慢：探测与单段总编码预算放宽；排队预算独立且不叠加进总墙钟的编码 deadline。
+        private const int HlsSegmentTimeoutMs = 60000;
+        private const int HlsQueueTimeoutMs = 20000;
+        private const int HlsProbeTimeoutMs = 45000;
+        private const int HlsMaxCachedSegments = 48;
+        private const long HlsMaxCachedBytes = 128L * 1024 * 1024;
+        private const int HlsMaxCompatBitrateKbps = 12000;
+        private static readonly TimeSpan HlsCacheTtl = TimeSpan.FromMinutes(15);
+
+        // 转码并发全局上限为 2；同一段并发请求还会在 _HlsSegmentInflight 合并成一次编码。
+        private static readonly SemaphoreSlim HlsTranscodeGate = new SemaphoreSlim(2, 2);
+        private static readonly object HlsEncoderLock = new object();
+        private static int _HlsEncoderChoice; // 0 未探测；1 h264_nvenc；2 libx264
+        // NVENC 故障（首次探测失败或段编码瞬时失败）只进入有界冷却，不永久禁用：
+        // 冷却到期后下一次调度的单次探测成功即可恢复 NVENC；默认 120 秒。
+        private const int DefaultHlsNvencCooldownSeconds = 120;
+        private static DateTime _HlsNvencCooldownUntilUtc = DateTime.MinValue;
+        private static readonly int HlsNvencCooldownSeconds = ReadHlsNvencCooldownSeconds();
+
+        // AV1 仅允许真实 av1_nvenc；能力探测全局单飞并缓存，运行失败进入有界冷却，绝无 CPU 回退。
+        private const int DefaultHlsAv1CooldownSeconds = 120;
+        private static readonly object HlsAv1Lock = new object();
+        private static DateTime _HlsAv1CooldownUntilUtc = DateTime.MinValue;
+        private static bool _HlsAv1CapabilityProbed;
+        private static bool _HlsAv1CapabilityAvailable;
+        private static Task<bool> _HlsAv1ProbeTask;
+        private static readonly int HlsAv1CooldownSeconds = ReadHlsAv1CooldownSeconds();
+
+        private static int ReadHlsAv1CooldownSeconds()
+        {
+            try {
+                string raw = Environment.GetEnvironmentVariable("Jvedio_HLS_AV1_COOLDOWN_SECONDS");
+                int seconds;
+                if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds))
+                    return Math.Max(1, Math.Min(3600, seconds));
+            } catch { }
+            return DefaultHlsAv1CooldownSeconds;
+        }
+
+        private static int ReadHlsNvencCooldownSeconds()
+        {
+            try {
+                string raw = Environment.GetEnvironmentVariable("Jvedio_HLS_NVENC_COOLDOWN_SECONDS");
+                int seconds;
+                if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds))
+                    return Math.Max(1, Math.Min(3600, seconds));
+            } catch { }
+            return DefaultHlsNvencCooldownSeconds;
+        }
+
+        // 参数依次：Key、Label、目标短边、目标视频码率、最低源码率。
+        // 归档只看源显示短边和源码率；横屏输出“高=短边”、竖屏输出“宽=短边”，
+        // 另一边按显示 DAR 等比计算：16:9 仍是 1280×720/854×480，4:3 则是 960×720/640×480。
+        private static readonly HlsProfile[] HlsProfiles = new[] {
+            new HlsProfile("1080p", "1080P", 1080, 8000, 10000),
+            new HlsProfile("720p", "720P", 720, 3500, 5000),
+            new HlsProfile("480p", "480P", 480, 1500, 2500)
+        };
+
+        private readonly object _HlsProbeLock = new object();
+        private readonly Dictionary<long, HlsProbeCacheEntry> _HlsProbeCache =
+            new Dictionary<long, HlsProbeCacheEntry>();
+        private readonly Dictionary<string, HlsProbeInflight> _HlsProbeInflight =
+            new Dictionary<string, HlsProbeInflight>(StringComparer.Ordinal);
+        private readonly object _HlsInflightLock = new object();
+        private readonly object _HlsAv1InitLock = new object();
+        private readonly ConcurrentDictionary<string, HlsInflightSegment> _HlsSegmentInflight =
+            new ConcurrentDictionary<string, HlsInflightSegment>(StringComparer.Ordinal);
+        private readonly object _HlsSegmentCacheLock = new object();
+        private readonly Dictionary<string, HlsCachedSegment> _HlsSegmentCache =
+            new Dictionary<string, HlsCachedSegment>(StringComparer.Ordinal);
+        private readonly LinkedList<string> _HlsSegmentLru = new LinkedList<string>();
+        private long _HlsCacheBytes;
+
+        // 第二级：有界磁盘 LRU。仅完整成功段会落盘；内存命中不重复写盘；磁盘任何错误都忽略。
+        private const long HlsDiskCacheDefaultBytes = 2L * 1024 * 1024 * 1024;
+        private static readonly string HlsDiskCacheDir =
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PlaybackCache", "hls");
+        private readonly long _HlsDiskCacheLimitBytes = ReadHlsDiskCacheLimitBytes();
+        private readonly object _HlsDiskLock = new object();
+        private bool _HlsDiskInitialized;
+
+        // 无敏感遥测：仅计数/时长，不含 token/源路径；供 /api/hls/stats 汇总。
+        private long _HlsStatSegmentRequests, _HlsStatMemHits, _HlsStatDiskHits, _HlsStatMisses;
+        private long _HlsStatInitRequests;
+        private long _HlsStatTranscodesStarted, _HlsStatWaiterCanceled, _HlsStatCanceled;
+        private long _HlsStatFailed, _HlsStatQueueTimeouts, _HlsStatTotalTimeouts;
+        private long _HlsStatAv1NvencOk, _HlsStatAv1Failures, _HlsStatAv1Requests, _HlsStatAv1MemHits, _HlsStatAv1DiskHits, _HlsStatAv1Misses;
+        private long _HlsStatAv1TranscodesStarted, _HlsStatAv1WaiterCanceled, _HlsStatAv1Canceled;
+        private long _HlsStatAv1Failed, _HlsStatAv1TotalTimeouts, _HlsStatAv1InitRequests;
+        private long _HlsStatQueueWaitMsTotal, _HlsStatQueueWaitMsMax, _HlsStatQueueWaitCount;
+        private long _HlsStatEncodeMsTotal, _HlsStatEncodeMsMax, _HlsStatEncodeCount;
+        private long _HlsStatEncNvenc, _HlsStatEncX264, _HlsStatFallbacks, _HlsStatOutputBytes;
+        private long _HlsStatDiskWrites, _HlsStatDiskEvictions, _HlsStatDiskErrors;
+        private int _HlsStatQueueWaiters, _HlsStatActiveEncodes;
+
+        private static long ReadHlsDiskCacheLimitBytes()
+        {
+            const long fallback = HlsDiskCacheDefaultBytes;
+            try {
+                string raw = Environment.GetEnvironmentVariable("Jvedio_HLS_DISK_CACHE_BYTES");
+                long value;
+                if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+                    return Math.Max(1L * 1024 * 1024, Math.Min(1024L * 1024 * 1024 * 1024, value));
+            } catch { }
+            return fallback;
+        }
+
+        private static string HlsSha256Hex(string text)
+        {
+            using (var sha = SHA256.Create()) {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(text ?? string.Empty));
+                var sb = new StringBuilder(hash.Length * 2);
+                foreach (byte b in hash)
+                    sb.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+                return sb.ToString();
+            }
+        }
+
+        private static void HlsUpdateMax(ref long target, long value)
+        {
+            while (true) {
+                long current = Interlocked.Read(ref target);
+                if (value <= current)
+                    return;
+                if (Interlocked.CompareExchange(ref target, value, current) == current)
+                    return;
+            }
+        }
+
+        private static bool IsValidHlsTsBytes(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 188 || bytes.Length % 188 != 0)
+                return false;
+            if (bytes[0] != 0x47)
+                return false;
+            return bytes.Length < 189 || bytes[188] == 0x47;
+        }
+
+        private void EnsureHlsDiskCacheInitializedLocked()
+        {
+            if (_HlsDiskInitialized)
+                return;
+            _HlsDiskInitialized = true;
+            try {
+                Directory.CreateDirectory(HlsDiskCacheDir);
+                foreach (string pattern in new[] { "*.tmp", "*.part" }) {
+                    foreach (string temp in Directory.GetFiles(HlsDiskCacheDir, pattern)) {
+                        try { File.Delete(temp); } catch { }
+                    }
+                }
+                EnforceHlsDiskQuotaLocked();
+            } catch {
+                // 磁盘二级缓存纯优化：目录不可用/权限不足完全忽略，不影响内存与转码。
+            }
+        }
+
+        private void EnforceHlsDiskQuotaLocked()
+        {
+            try {
+                var files = new List<FileInfo>();
+                long total = 0;
+                var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var quotaFiles = new List<string>();
+                foreach (string pattern in new[] { "*.ts", "*.m4s", "*.mp4" })
+                    foreach (string file in Directory.GetFiles(HlsDiskCacheDir, pattern))
+                        if (seenFiles.Add(file)) quotaFiles.Add(file);
+                foreach (string file in quotaFiles) {
+                    var info = new FileInfo(file);
+                    if (!info.Exists)
+                        continue;
+                    if (info.Length <= 0) {
+                        try { info.Delete(); } catch { }
+                        continue;
+                    }
+                    total += info.Length;
+                    files.Add(info);
+                }
+                if (total <= _HlsDiskCacheLimitBytes)
+                    return;
+                files.Sort((a, b) => a.LastWriteTimeUtc.CompareTo(b.LastWriteTimeUtc));
+                foreach (FileInfo info in files) {
+                    if (total <= _HlsDiskCacheLimitBytes)
+                        break;
+                    long length = info.Length;
+                    try {
+                        info.Delete();
+                        total -= length;
+                        Interlocked.Increment(ref _HlsStatDiskEvictions);
+                    } catch { }
+                }
+            } catch { }
+        }
+
+        private bool TryGetHlsDiskSegment(string key, out byte[] bytes)
+        {
+            return TryGetHlsDiskEntry(key, ".ts", 0, out bytes);
+        }
+
+        /// <summary>kind: 0=H264 MPEG-TS, 1=AV1 fMP4 init, 2=AV1 fMP4 moof+mdat。</summary>
+        private bool TryGetHlsDiskEntry(string key, string extension, int kind, out byte[] bytes)
+        {
+            bytes = null;
+            string file = null;
+            try {
+                lock (_HlsDiskLock) {
+                    EnsureHlsDiskCacheInitializedLocked();
+                    file = Path.Combine(HlsDiskCacheDir, HlsSha256Hex(key) + extension);
+                    var info = new FileInfo(file);
+                    if (!info.Exists || info.Length <= 0 || info.Length > HlsMaxOutputBytes)
+                        return false;
+                    bytes = File.ReadAllBytes(file);
+                    bool valid;
+                    if (kind == 0) {
+                        valid = IsValidHlsTsBytes(bytes);
+                    } else {
+                        string verifyError;
+                        valid = kind == 1 ? IsValidAv1InitBytes(bytes, out verifyError)
+                            : IsValidAv1MediaBytes(bytes, out verifyError);
+                    }
+                    if (!valid) {
+                        try { info.Delete(); } catch { }
+                        bytes = null;
+                        return false;
+                    }
+                    try { File.SetLastWriteTimeUtc(file, DateTime.UtcNow); } catch { }
+                    return true;
+                }
+            } catch {
+                Interlocked.Increment(ref _HlsStatDiskErrors);
+                bytes = null;
+                return false;
+            }
+        }
+
+        private void PutHlsDiskSegment(string key, byte[] bytes)
+        {
+            PutHlsDiskEntry(key, bytes, ".ts");
+        }
+
+        private void PutHlsDiskEntry(string key, byte[] bytes, string extension)
+        {
+            if (bytes == null || bytes.Length <= 0 || bytes.Length > HlsMaxOutputBytes)
+                return;
+            string temp = null;
+            try {
+                lock (_HlsDiskLock) {
+                    EnsureHlsDiskCacheInitializedLocked();
+                    string file = Path.Combine(HlsDiskCacheDir, HlsSha256Hex(key) + extension);
+                    temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    File.WriteAllBytes(temp, bytes);
+                    try { File.SetLastWriteTimeUtc(temp, DateTime.UtcNow); } catch { }
+                    if (File.Exists(file))
+                        File.Delete(file);
+                    File.Move(temp, file);
+                    temp = null;
+                    Interlocked.Increment(ref _HlsStatDiskWrites);
+                    EnforceHlsDiskQuotaLocked();
+                }
+            } catch {
+                Interlocked.Increment(ref _HlsStatDiskErrors);
+                if (temp != null) {
+                    try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                }
+            }
+        }
+
+        private sealed class HlsProfile
+        {
+            public readonly string Key;
+            public readonly string Label;
+            public readonly int Height;           // 目标短边（档位按短边归档，横竖屏通用）
+            public readonly int BitrateKbps;
+            public readonly int MinSourceKbps;
+
+            public HlsProfile(string key, string label, int shortSide,
+                int bitrateKbps, int minSourceKbps)
+            {
+                Key = key;
+                Label = label;
+                Height = shortSide;
+                BitrateKbps = bitrateKbps;
+                MinSourceKbps = minSourceKbps;
+            }
+        }
+
+        private sealed class HlsRenditionSpec
+        {
+            public string Key;
+            public string Label;
+            public int Width;
+            public int Height;
+            public int BitrateKbps;
+            public bool IsCompat;
+            public string Codec = "h264";
+            public string Tier;
+            public string FallbackKey;
+            public bool IsAv1 { get { return Codec == "av1"; } }
+        }
+
+        private sealed class HlsProbeResult
+        {
+            public bool Success;
+            public string Identity;
+            public int Width;            // 旋转后的编码宽高（内部探测口径）
+            public int Height;
+            public double DisplayAspect;
+            public int DisplayWidth;     // 对外统一口径：按 SAR/旋转折算的方形像素显示宽高（偶数）
+            public int DisplayHeight;
+            public double DurationSeconds;
+            public int BitrateKbps;
+            public double RFrameRate;
+            public double AvgFrameRate;
+            public bool Irregular;
+            public int FpsNum = 30000;
+            public int FpsDen = 1001;
+            public bool HasAudio;
+            // 供 faststart 无损缓存做全轨资格判定（不解码、不重编码）：
+            public int VideoCount, AudioCount, SubtitleCount, DataCount, AttachmentCount, ChapterCount;
+            public string TrackSignature = string.Empty; // 按源流顺序拼接的 codec_type 列表
+            public DateTime FailedAtUtc;
+
+            public static HlsProbeResult Fail(string identity)
+            {
+                return new HlsProbeResult {
+                    Success = false,
+                    Identity = identity,
+                    FailedAtUtc = DateTime.UtcNow
+                };
+            }
+        }
+
+        private sealed class HlsProbeCacheEntry
+        {
+            public string Identity;
+            public HlsProbeResult Result;
+        }
+
+        private sealed class HlsProbeInflight
+        {
+            public string Key;
+            public Task<HlsProbeResult> Task;
+        }
+
+        private sealed class HlsCachedSegment
+        {
+            public byte[] Bytes;
+            public LinkedListNode<string> Node;
+            public DateTime CachedUtc;
+        }
+
+        /// <summary>
+        /// 同一段的共享转码任务：每个请求只是等待者；共享 Cts 不绑定某个请求，
+        /// 只有最后一个等待者取消/离开或服务停机才取消它。
+        /// </summary>
+        private sealed class HlsInflightSegment
+        {
+            public string Key;
+            public Task<byte[]> Task;
+            public CancellationTokenSource Cts;
+            public int Waiters;
+            public bool Finished;
+        }
+
+        private sealed class HlsStdoutCapture
+        {
+            public byte[] Data;
+            public bool Overflow;
+        }
+
+        private sealed class HlsProcessOutcome
+        {
+            public bool Success;
+            public byte[] Output;
+            public string ErrorText;
+            public bool Canceled;
+            public bool TimedOut;
+            public bool Overflow;
+        }
+
+        private sealed class HlsSegmentTimeoutException : TimeoutException
+        {
+            public HlsSegmentTimeoutException() : base("segment total deadline exceeded") { }
+        }
+
+        /// <summary>
+        /// 读取源文件大小/修改时间作为探测与段缓存的身份；源被替换后自动重新探测/转码。
+        /// </summary>
+        private static string GetHlsSourceIdentity(string path)
+        {
+            try {
+                var info = new FileInfo(path);
+                if (!info.Exists)
+                    return null;
+                return path.ToLowerInvariant() + "|"
+                    + info.Length.ToString(CultureInfo.InvariantCulture) + "|"
+                    + info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+            } catch {
+                return null;
+            }
+        }
+
+        private HlsProbeResult GetHlsProbe(long dataId, string sourcePath)
+        {
+            string identity = GetHlsSourceIdentity(sourcePath);
+            if (identity == null)
+                return null;
+
+            HlsProbeInflight flight = null;
+            string flightKey = dataId.ToString(CultureInfo.InvariantCulture) + "|" + identity;
+
+            // 锁只包字典查找/登记：ffprobe 最长 45s（机械盘冷唤醒预算）的 IO 绝不在全局锁内运行。
+            lock (_HlsProbeLock) {
+                HlsProbeCacheEntry cached;
+                if (_HlsProbeCache.TryGetValue(dataId, out cached) && cached.Identity == identity) {
+                    if (cached.Result.Success)
+                        return cached.Result;
+                    // 探测失败短时负缓存，避免列表/详情高频请求反复拉起 ffprobe；到期后重试。
+                    if ((DateTime.UtcNow - cached.Result.FailedAtUtc).TotalSeconds < 10)
+                        return cached.Result;
+                }
+
+                if (!_HlsProbeInflight.TryGetValue(flightKey, out flight)) {
+                    flight = new HlsProbeInflight { Key = flightKey };
+                    _HlsProbeInflight[flightKey] = flight;
+                    // 同 dataId/源身份只跑一个 ffprobe；不同 dataId/源各有 flight，互不阻塞。
+                    flight.Task = Task.Run(() => RunHlsProbeFlight(dataId, sourcePath, identity, flight));
+                }
+            }
+            return flight.Task.GetAwaiter().GetResult();
+        }
+
+        private HlsProbeResult RunHlsProbeFlight(long dataId, string sourcePath, string identity,
+            HlsProbeInflight flight)
+        {
+            HlsProbeResult result;
+            try {
+                result = ProbeHlsSource(sourcePath, identity);
+            } catch (Exception ex) {
+                App.Logger?.Warn($"LAN 播放探测异常 DataID={dataId}: {ex.Message}");
+                result = null;
+            }
+            if (result == null)
+                result = HlsProbeResult.Fail(identity);
+
+            lock (_HlsProbeLock) {
+                if (_HlsProbeCache.Count >= 512) {
+                    var stale = new List<long>();
+                    foreach (var pair in _HlsProbeCache) {
+                        if (!pair.Value.Result.Success
+                            || (DateTime.UtcNow - pair.Value.Result.FailedAtUtc).TotalMinutes > 2)
+                            stale.Add(pair.Key);
+                    }
+                    if (stale.Count == 0)
+                        _HlsProbeCache.Clear();
+                    else
+                        foreach (long key in stale)
+                            _HlsProbeCache.Remove(key);
+                }
+
+                _HlsProbeCache[dataId] = new HlsProbeCacheEntry {
+                    Identity = identity,
+                    Result = result
+                };
+                HlsProbeInflight current;
+                if (_HlsProbeInflight.TryGetValue(flight.Key, out current)
+                    && object.ReferenceEquals(current, flight)) {
+                    _HlsProbeInflight.Remove(flight.Key);
+                }
+            }
+            return result;
+        }
+
+        private sealed class HlsFfmpegCapability
+        {
+            public bool Valid;
+            public string Reason;
+        }
+
+        private static readonly object HlsFfmpegResolverLock = new object();
+        private static readonly Dictionary<string, HlsFfmpegCapability> HlsFfmpegCapabilityCache =
+            new Dictionary<string, HlsFfmpegCapability>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> HlsFfmpegLoggedCandidates =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static string _HlsLastSelectionLog;
+
+        private static string HlsEnvOrFolder(string envName, Environment.SpecialFolder fallback)
+        {
+            try {
+                string env = Environment.GetEnvironmentVariable(envName);
+                if (!string.IsNullOrWhiteSpace(env))
+                    return env.Trim();
+            } catch { }
+            try {
+                return Environment.GetFolderPath(fallback);
+            } catch {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// HLS 专用 ffmpeg 解析：环境变量 Jvedio_HLS_FFMPEG / 旧配置 / PATH / 常见现代安装目录，
+        /// 每个候选都实际跑一次轻量编码，验证 -fps_mode、fps/scale 滤镜、libx264 与关键帧参数。
+        /// 绝不因旧配置存在就盲信它；不改动截图/下载使用的 ResolveFFmpegPath。
+        /// </summary>
+        private static string ResolveHlsFFmpegPath()
+        {
+            List<string> candidates = BuildHlsFfmpegCandidates();
+            string selected = null;
+            string selectionLog = null;
+            foreach (string candidate in candidates) {
+                if (!File.Exists(candidate))
+                    continue;
+                HlsFfmpegCapability capability = GetHlsFfmpegCapability(candidate);
+                if (capability.Valid) {
+                    selected = candidate;
+                    break;
+                }
+            }
+
+            lock (HlsFfmpegResolverLock) {
+                string message = selected != null
+                    ? "LAN HLS ffmpeg: " + selected
+                    : "LAN HLS ffmpeg: 无可用现代 ffmpeg（Playback 将为空，原画直出不受影响）";
+                if (!string.Equals(_HlsLastSelectionLog, message, StringComparison.Ordinal)) {
+                    _HlsLastSelectionLog = message;
+                    selectionLog = message;
+                }
+            }
+            if (selectionLog != null)
+                App.Logger?.Info(selectionLog);
+            return selected;
+        }
+
+        private static List<string> BuildHlsFfmpegCandidates()
+        {
+            var candidates = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            AddHlsCandidate(candidates, seen, Environment.GetEnvironmentVariable("Jvedio_HLS_FFMPEG"));
+            try {
+                AddHlsCandidate(candidates, seen, ConfigManager.FFmpegConfig?.Path);
+            } catch { }
+
+            AddHlsPathCandidates(candidates, seen, "ffmpeg.exe");
+            AddHlsKnownCandidates(candidates, seen, "ffmpeg.exe");
+            return candidates;
+        }
+
+        private static void AddHlsPathCandidates(List<string> candidates, HashSet<string> seen, string exeName)
+        {
+            string pathVar = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+            foreach (string dir in pathVar.Split(Path.PathSeparator)) {
+                if (string.IsNullOrWhiteSpace(dir))
+                    continue;
+                try {
+                    AddHlsCandidate(candidates, seen, Path.Combine(dir.Trim(), exeName));
+                } catch {
+                    // 忽略非法 PATH 段
+                }
+            }
+        }
+
+        private static void AddHlsKnownCandidates(List<string> candidates, HashSet<string> seen, string exeName)
+        {
+            try {
+                AddHlsCandidate(candidates, seen,
+                    Path.Combine(AppDomain.CurrentDomain.BaseDirectory, exeName));
+            } catch { }
+
+            string local = HlsEnvOrFolder("LOCALAPPDATA", Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrWhiteSpace(local)) {
+                try { AddHlsCandidate(candidates, seen, Path.Combine(local, "Microsoft", "WinGet", "Links", exeName)); } catch { }
+                try {
+                    string packages = Path.Combine(local, "Microsoft", "WinGet", "Packages");
+                    if (Directory.Exists(packages)) {
+                        string[] packageDirs = Directory.GetDirectories(packages);
+                        Array.Sort(packageDirs, StringComparer.OrdinalIgnoreCase);
+                        Array.Reverse(packageDirs); // 名称较大的新版优先，能力探测仍会逐个校验
+                        foreach (string packageDir in packageDirs) {
+                            string packageName = Path.GetFileName(packageDir) ?? string.Empty;
+                            if (packageName.IndexOf("ffmpeg", StringComparison.OrdinalIgnoreCase) < 0)
+                                continue;
+                            AddHlsCandidate(candidates, seen, Path.Combine(packageDir, "bin", exeName));
+                            string[] versionDirs;
+                            try { versionDirs = Directory.GetDirectories(packageDir); } catch { continue; }
+                            Array.Sort(versionDirs, StringComparer.OrdinalIgnoreCase);
+                            Array.Reverse(versionDirs);
+                            foreach (string versionDir in versionDirs)
+                                AddHlsCandidate(candidates, seen, Path.Combine(versionDir, "bin", exeName));
+                        }
+                    }
+                } catch { }
+            }
+
+            string userProfile = HlsEnvOrFolder("USERPROFILE", Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrWhiteSpace(userProfile)) {
+                try { AddHlsCandidate(candidates, seen, Path.Combine(userProfile, "scoop", "shims", exeName)); } catch { }
+            }
+
+            string programData = HlsEnvOrFolder("ProgramData", Environment.SpecialFolder.CommonApplicationData);
+            if (!string.IsNullOrWhiteSpace(programData)) {
+                try { AddHlsCandidate(candidates, seen, Path.Combine(programData, "chocolatey", "bin", exeName)); } catch { }
+            }
+        }
+
+        private static void AddHlsCandidate(List<string> candidates, HashSet<string> seen, string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                return;
+            string full;
+            try {
+                string expanded = Environment.ExpandEnvironmentVariables(raw.Trim().Trim('"'));
+                if (string.IsNullOrWhiteSpace(expanded))
+                    return;
+                full = Path.GetFullPath(expanded);
+            } catch {
+                return;
+            }
+            if (!seen.Add(full))
+                return;
+            candidates.Add(full);
+        }
+
+        private static HlsFfmpegCapability GetHlsFfmpegCapability(string path)
+        {
+            string key;
+            try {
+                var info = new FileInfo(path);
+                if (!info.Exists)
+                    return new HlsFfmpegCapability { Valid = false, Reason = "not found" };
+                key = path.ToLowerInvariant() + "|"
+                    + info.Length.ToString(CultureInfo.InvariantCulture) + "|"
+                    + info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+            } catch (Exception ex) {
+                return new HlsFfmpegCapability { Valid = false, Reason = ex.Message };
+            }
+
+            lock (HlsFfmpegResolverLock) {
+                HlsFfmpegCapability cached;
+                if (HlsFfmpegCapabilityCache.TryGetValue(key, out cached))
+                    return cached;
+
+                // 实际编码 0.25s 小样，覆盖 HLS 用到的现代选项（-fps_mode 为 5.1 才引入）。
+                string args = "-hide_banner -loglevel error -nostdin -f lavfi "
+                    + "-i color=c=black:s=128x72:r=24 -t 0.25 -an "
+                    + "-vf setpts=PTS-STARTPTS,fps=30000/1001:round=near,scale=128:72:flags=bicubic,setsar=1 "
+                    + "-fps_mode cfr -c:v libx264 -preset veryfast -profile:v high -pix_fmt yuv420p "
+                    + "-g 4 -keyint_min 4 -sc_threshold 0 -flags +cgop "
+                    + "-force_key_frames expr:eq(t,0) -f null NUL";
+                bool ran = false;
+                string stdout = string.Empty, stderr = string.Empty;
+                try {
+                    ran = RunProcessWithTimeout(path, args, 5000, out stdout, out stderr);
+                } catch (Exception ex) {
+                    stderr = ex.Message;
+                }
+                var capability = new HlsFfmpegCapability {
+                    Valid = ran && string.IsNullOrWhiteSpace(stderr),
+                    Reason = ran ? SanitizeHlsLog(stderr) : "capability probe timeout/start failure"
+                };
+
+                if (HlsFfmpegCapabilityCache.Count >= 128)
+                    HlsFfmpegCapabilityCache.Clear();
+                HlsFfmpegCapabilityCache[key] = capability;
+
+                if (HlsFfmpegLoggedCandidates.Add(key)) {
+                    if (capability.Valid)
+                        App.Logger?.Info("LAN HLS ffmpeg candidate ok: " + path);
+                    else
+                        App.Logger?.Warn("LAN HLS 跳过不兼容 ffmpeg：" + path + "（" + capability.Reason + "）");
+                }
+                return capability;
+            }
+        }
+
+        /// <summary>
+        /// HLS 使用的 ffprobe：优先取已选现代 ffmpeg 同目录的 ffprobe.exe，再查 PATH 与常见现代安装目录。
+        /// </summary>
+        private static string ResolveHlsFFprobePath(string hlsFfmpeg)
+        {
+            var candidates = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(hlsFfmpeg)) {
+                try {
+                    string dir = Path.GetDirectoryName(hlsFfmpeg);
+                    if (!string.IsNullOrEmpty(dir))
+                        AddHlsCandidate(candidates, seen, Path.Combine(dir, "ffprobe.exe"));
+                } catch { }
+            }
+            AddHlsPathCandidates(candidates, seen, "ffprobe.exe");
+            AddHlsKnownCandidates(candidates, seen, "ffprobe.exe");
+            foreach (string candidate in candidates) {
+                if (File.Exists(candidate))
+                    return candidate;
+            }
+            return null;
+        }
+
+        private HlsProbeResult ProbeHlsSource(string sourcePath, string identity)
+        {
+            // HLS 必须使用通过轻量实编码能力探测的现代 ffmpeg；旧配置仅作为候选之一，不是权威。
+            string hlsFfmpeg = ResolveHlsFFmpegPath();
+            if (string.IsNullOrEmpty(hlsFfmpeg))
+                return null;
+            string ffprobe = ResolveHlsFFprobePath(hlsFfmpeg);
+            if (string.IsNullOrEmpty(ffprobe))
+                return null;
+
+            string args = "-v error -print_format json -show_entries "
+                + "format=duration,size,bit_rate:stream=index,codec_type,width,height,bit_rate,r_frame_rate,avg_frame_rate,sample_aspect_ratio:stream_side_data=rotation:chapter=start_time "
+                + "-i " + QuoteProcessArgument(sourcePath);
+            string stdout, stderr;
+            if (!RunProcessWithTimeout(ffprobe, args, HlsProbeTimeoutMs, out stdout, out stderr)
+                || string.IsNullOrWhiteSpace(stdout))
+                return null;
+
+            JObject root;
+            try {
+                root = JObject.Parse(stdout);
+            } catch {
+                return null;
+            }
+
+            JObject format = root["format"] as JObject;
+            JArray streams = root["streams"] as JArray;
+            if (format == null || streams == null)
+                return null;
+
+            double duration = ParseHlsDouble(format["duration"]);
+            if (double.IsNaN(duration) || double.IsInfinity(duration) || duration <= 0 || duration > 86400)
+                return null;
+
+            JObject video = null;
+            bool hasAudio = false;
+            int videoCount = 0, audioCount = 0, subtitleCount = 0, dataCount = 0, attachmentCount = 0;
+            var trackTypes = new List<string>();
+            foreach (JToken token in streams) {
+                var stream = token as JObject;
+                if (stream == null)
+                    continue;
+                string type = (Convert.ToString(stream["codec_type"], CultureInfo.InvariantCulture) ?? string.Empty)
+                    .Trim().ToLowerInvariant();
+                if (!string.IsNullOrEmpty(type))
+                    trackTypes.Add(type);
+                if (string.Equals(type, "video", StringComparison.OrdinalIgnoreCase)) {
+                    videoCount++;
+                    if (video == null)
+                        video = stream;
+                } else if (string.Equals(type, "audio", StringComparison.OrdinalIgnoreCase)) {
+                    audioCount++;
+                    hasAudio = true;
+                } else if (string.Equals(type, "subtitle", StringComparison.OrdinalIgnoreCase)) {
+                    subtitleCount++;
+                } else if (string.Equals(type, "data", StringComparison.OrdinalIgnoreCase)) {
+                    dataCount++;
+                } else if (string.Equals(type, "attachment", StringComparison.OrdinalIgnoreCase)) {
+                    attachmentCount++;
+                }
+            }
+            if (video == null)
+                return null;
+            var chapters = root["chapters"] as JArray;
+            int chapterCount = chapters != null ? chapters.Count : 0;
+
+            int width = ParseHlsInt(video["width"]);
+            int height = ParseHlsInt(video["height"]);
+            if (width <= 0 || height <= 0)
+                return null;
+
+            long probeSize = 0;
+            long.TryParse(Convert.ToString(format["size"], CultureInfo.InvariantCulture),
+                NumberStyles.Integer, CultureInfo.InvariantCulture, out probeSize);
+            if (probeSize <= 0) {
+                try { probeSize = new FileInfo(sourcePath).Length; } catch { probeSize = 0; }
+            }
+
+            double bitrate = ParseHlsDouble(format["bit_rate"]);
+            if ((double.IsNaN(bitrate) || bitrate <= 0) && probeSize > 0)
+                bitrate = probeSize * 8.0 / duration;
+            if (double.IsNaN(bitrate) || double.IsInfinity(bitrate) || bitrate <= 0)
+                return null;
+
+            double sarNum = 1, sarDen = 1;
+            string sarText = Convert.ToString(video["sample_aspect_ratio"], CultureInfo.InvariantCulture);
+            if (!string.IsNullOrEmpty(sarText)) {
+                string[] sarParts = sarText.Split(':');
+                double parsedNum, parsedDen;
+                if (sarParts.Length == 2
+                    && double.TryParse(sarParts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out parsedNum)
+                    && double.TryParse(sarParts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out parsedDen)
+                    && parsedNum > 0 && parsedDen > 0) {
+                    sarNum = parsedNum;
+                    sarDen = parsedDen;
+                }
+            }
+
+            int rotation = 0;
+            JArray sideData = video["side_data_list"] as JArray;
+            if (sideData != null) {
+                foreach (JToken token in sideData) {
+                    var side = token as JObject;
+                    if (side == null)
+                        continue;
+                    JToken rotToken = side["rotation"];
+                    if (rotToken != null) {
+                        int parsedRotation;
+                        if (int.TryParse(Convert.ToString(rotToken, CultureInfo.InvariantCulture),
+                            NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedRotation)) {
+                            rotation = parsedRotation;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (rotation == 0) {
+                JObject tags = video["tags"] as JObject;
+                if (tags != null) {
+                    JToken rotateTag = tags["rotate"];
+                    int parsedRotation;
+                    if (rotateTag != null
+                        && int.TryParse(Convert.ToString(rotateTag, CultureInfo.InvariantCulture),
+                            NumberStyles.Integer, CultureInfo.InvariantCulture, out parsedRotation))
+                        rotation = parsedRotation;
+                }
+            }
+            rotation = ((rotation % 360) + 360) % 360;
+
+            double aspect = (double)width * sarNum / (sarDen * height);
+            if (rotation == 90 || rotation == 270) {
+                int swapped = width;
+                width = height;
+                height = swapped;
+                aspect = 1.0 / aspect;
+            }
+            if (double.IsNaN(aspect) || double.IsInfinity(aspect) || aspect <= 0)
+                aspect = (double)width / height;
+
+            // SAR 非 1:1 或带旋转时，对外尺寸统一为方形像素显示口径：
+            // 高度向下取偶（不放大），宽度按显示 DAR 计算并取偶；转码 scale 也用同一组宽高。
+            int displayHeight = EvenFloor(height);
+            int displayWidth = HlsWidthForAspect(aspect, displayHeight);
+
+            long avgNum, avgDen, rNum, rDen;
+            ParseHlsRational(Convert.ToString(video["avg_frame_rate"], CultureInfo.InvariantCulture), out avgNum, out avgDen);
+            ParseHlsRational(Convert.ToString(video["r_frame_rate"], CultureInfo.InvariantCulture), out rNum, out rDen);
+            double avgRate = avgDen > 0 ? (double)avgNum / avgDen : 0;
+            double rRate = rDen > 0 ? (double)rNum / rDen : 0;
+            bool irregular = rRate > 0 && avgRate > 0 && Math.Abs(avgRate - rRate) / rRate > 0.02;
+
+            int fpsNum, fpsDen;
+            ChooseHlsFps(avgRate, rRate, avgNum, avgDen, rNum, rDen, out fpsNum, out fpsDen);
+
+            int kbps = (int)Math.Round(bitrate / 1000.0, MidpointRounding.AwayFromZero);
+            if (kbps <= 0)
+                kbps = 1;
+
+            return new HlsProbeResult {
+                Success = true,
+                Identity = identity,
+                Width = width,
+                Height = height,
+                DisplayAspect = aspect,
+                DisplayWidth = displayWidth,
+                DisplayHeight = displayHeight,
+                DurationSeconds = duration,
+                BitrateKbps = kbps,
+                AvgFrameRate = avgRate,
+                RFrameRate = rRate,
+                Irregular = irregular,
+                FpsNum = fpsNum,
+                FpsDen = fpsDen,
+                HasAudio = hasAudio,
+                VideoCount = videoCount,
+                AudioCount = audioCount,
+                SubtitleCount = subtitleCount,
+                DataCount = dataCount,
+                AttachmentCount = attachmentCount,
+                ChapterCount = chapterCount,
+                TrackSignature = string.Join(",", trackTypes.ToArray())
+            };
+        }
+
+        /// <summary>
+        /// faststart 无损缓存只接受“恰好 1 视频 + 0/1 音频（且顺序 video[,audio]）、
+        /// 无字幕/数据/附件/章节”的简单容器；其它源继续 /stream 原画直出全部轨道，绝不缓存。
+        /// </summary>
+        private static bool IsFaststartTrackLayoutEligible(HlsProbeResult probe)
+        {
+            if (probe == null || !probe.Success)
+                return false;
+            if (probe.VideoCount != 1 || probe.AudioCount > 1
+                || probe.SubtitleCount != 0 || probe.DataCount != 0
+                || probe.AttachmentCount != 0 || probe.ChapterCount != 0)
+                return false;
+            return probe.TrackSignature == "video" || probe.TrackSignature == "video,audio";
+        }
+
+        private static double ParseHlsDouble(JToken token)
+        {
+            if (token == null)
+                return 0;
+            string raw = Convert.ToString(token, CultureInfo.InvariantCulture);
+            double value;
+            if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+                return 0;
+            return value;
+        }
+
+        private static int ParseHlsInt(JToken token)
+        {
+            if (token == null)
+                return 0;
+            int value;
+            if (!int.TryParse(Convert.ToString(token, CultureInfo.InvariantCulture),
+                NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+                return 0;
+            return value;
+        }
+
+        private static void ParseHlsRational(string raw, out long numerator, out long denominator)
+        {
+            numerator = 0;
+            denominator = 0;
+            if (string.IsNullOrWhiteSpace(raw))
+                return;
+            string[] parts = raw.Trim().Split('/');
+            long n, d = 1;
+            if (parts.Length < 1 || parts.Length > 2)
+                return;
+            if (!long.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out n))
+                return;
+            if (parts.Length == 2
+                && !long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out d))
+                return;
+            if (n <= 0 || d <= 0)
+                return;
+            numerator = n;
+            denominator = d;
+        }
+
+        /// <summary>
+        /// 所有转码输出都走恒定帧率：优先吸附到常见广播帧率，避免保留源片的 VFR 间隔。
+        /// </summary>
+        private static void ChooseHlsFps(double avgRate, double rRate,
+            long avgNum, long avgDen, long rNum, long rDen, out int fpsNum, out int fpsDen)
+        {
+            double prefer = (avgRate >= 1 && avgRate <= 120) ? avgRate
+                : ((rRate >= 1 && rRate <= 120) ? rRate : 0);
+            if (prefer > 0) {
+                int[,] standard = new int[,] {
+                    { 24000, 1001 }, { 24, 1 }, { 25, 1 }, { 30000, 1001 }, { 30, 1 },
+                    { 48000, 1001 }, { 48, 1 }, { 50, 1 }, { 60000, 1001 }, { 60, 1 }, { 120, 1 }
+                };
+                double bestDiff = double.MaxValue;
+                int bestNum = 0, bestDen = 0;
+                for (int i = 0; i < standard.GetLength(0); i++) {
+                    double candidate = (double)standard[i, 0] / standard[i, 1];
+                    double diff = Math.Abs(prefer - candidate) / candidate;
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        bestNum = standard[i, 0];
+                        bestDen = standard[i, 1];
+                    }
+                }
+                if (bestNum > 0 && bestDiff <= 0.06) {
+                    fpsNum = bestNum;
+                    fpsDen = bestDen;
+                    return;
+                }
+            }
+
+            // 非标准帧率：沿用探测到的精确有理数，保持时长/音画同步。
+            if (avgRate >= 1 && avgRate <= 120
+                && avgNum > 0 && avgDen > 0 && avgNum <= int.MaxValue && avgDen <= int.MaxValue) {
+                fpsNum = (int)avgNum;
+                fpsDen = (int)avgDen;
+                return;
+            }
+            if (rRate >= 1 && rRate <= 120
+                && rNum > 0 && rDen > 0 && rNum <= int.MaxValue && rDen <= int.MaxValue) {
+                fpsNum = (int)rNum;
+                fpsDen = (int)rDen;
+                return;
+            }
+            fpsNum = 30000;
+            fpsDen = 1001;
+        }
+
+        private static int EvenFloor(int value)
+        {
+            if (value <= 2)
+                return 2;
+            return value - (value & 1);
+        }
+
+        private static int HlsWidthForAspect(double aspect, int height)
+        {
+            int width = (int)Math.Round(aspect * height / 2.0, MidpointRounding.AwayFromZero) * 2;
+            return Math.Max(2, width);
+        }
+
+        /// <summary>
+        /// 按显示方向/短边归一化普通档位：竖屏短边是宽（720→720×1280、480→480×854），
+        /// 横屏短边是高（720→1280×720），等比例且不放大；方形按横屏分支处理。
+        /// </summary>
+        private static void GetHlsTargetDimensions(HlsProbeResult probe, int targetShortSide,
+            out int width, out int height)
+        {
+            if (probe.DisplayWidth < probe.DisplayHeight) {
+                width = EvenFloor(targetShortSide);
+                height = Math.Max(width, HlsWidthForAspect(
+                    (double)probe.DisplayHeight / probe.DisplayWidth, width));
+            } else {
+                height = EvenFloor(targetShortSide);
+                width = HlsWidthForAspect(probe.DisplayAspect, height);
+            }
+        }
+
+        /// <summary>
+        /// 按画质从高到低生成白名单档位。普通档位仅要求源显示短边达到档位、源码率足够，
+        /// 按显示 DAR 等比输出（4:3/3:2/方形不会被长边门槛误删）；irregular 且源显示
+        /// 长边≤1920、短边≤1080（横竖屏等价）时，首位追加 compat。
+        /// </summary>
+        private List<HlsRenditionSpec> BuildHlsRenditions(HlsProbeResult probe)
+        {
+            var list = new List<HlsRenditionSpec>();
+            if (probe == null || !probe.Success)
+                return list;
+
+            int longSide = Math.Max(probe.DisplayWidth, probe.DisplayHeight);
+            int shortSide = Math.Min(probe.DisplayWidth, probe.DisplayHeight);
+
+            // 全部档位规则统一按显示口径的短边/长边判断；compat 与 Playback 的源显示宽高完全一致。
+            bool addCompat = probe.Irregular && longSide <= 1920 && shortSide <= 1080;
+            if (addCompat) {
+                int bitrate = Math.Min(HlsMaxCompatBitrateKbps,
+                    Math.Max(8000, (int)Math.Round(probe.BitrateKbps * 1.25, MidpointRounding.AwayFromZero)));
+                list.Add(new HlsRenditionSpec {
+                    Key = "compat",
+                    Label = "兼容",
+                    Width = probe.DisplayWidth,
+                    Height = probe.DisplayHeight,
+                    BitrateKbps = bitrate,
+                    IsCompat = true,
+                    Codec = "h264",
+                    Tier = "compat"
+                });
+            }
+
+            foreach (HlsProfile profile in HlsProfiles) {
+                if (shortSide < profile.Height || probe.BitrateKbps < profile.MinSourceKbps)
+                    continue;
+                int width, height;
+                GetHlsTargetDimensions(probe, profile.Height, out width, out height);
+                list.Add(new HlsRenditionSpec {
+                    Key = profile.Key,
+                    Label = profile.Label,
+                    Width = width,
+                    Height = height,
+                    BitrateKbps = profile.BitrateKbps,
+                    IsCompat = false,
+                    Codec = "h264",
+                    Tier = profile.Key
+                });
+            }
+            int h264Count = list.Count;
+            // AV1 fMP4 的 tfdt 仅带固定段槽（无视频帧间隙依据）：只对非不规则 CFR 源追加；
+            // 任何 Irregular/VFR 源（含现有 H264 compat 档）一律只保留 H264/TS，绝不广告或生成 AV1。
+            if (h264Count > 0 && !probe.Irregular && IsAv1HlsAvailable()) {
+                for (int i = 0; i < h264Count; i++) {
+                    HlsRenditionSpec baseSpec = list[i];
+                    int av1Bitrate;
+                    if (baseSpec.Tier == "1080p")
+                        av1Bitrate = 6500;
+                    else if (baseSpec.Tier == "720p")
+                        av1Bitrate = 2400;
+                    else if (baseSpec.Tier == "480p")
+                        av1Bitrate = 1000;
+                    else
+                        av1Bitrate = Math.Max(6000, Math.Min(10000, probe.BitrateKbps));
+                    list.Add(new HlsRenditionSpec {
+                        Key = baseSpec.Key + "-av1",
+                        Label = baseSpec.Label + " · AV1",
+                        Width = baseSpec.Width,
+                        Height = baseSpec.Height,
+                        BitrateKbps = av1Bitrate,
+                        IsCompat = baseSpec.IsCompat,
+                        Codec = "av1",
+                        Tier = baseSpec.Tier,
+                        FallbackKey = baseSpec.Key
+                    });
+                }
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// 详情页 Playback 字段。探测失败返回 null；任何异常都不能影响 /stream 原画。
+        /// </summary>
+        private JObject BuildHlsPlaybackDto(long dataId, HlsProbeResult probe)
+        {
+            if (probe == null || !probe.Success)
+                return null;
+
+            List<HlsRenditionSpec> specs = BuildHlsRenditions(probe);
+            bool hasCompat = specs.Count > 0 && specs[0].IsCompat;
+            string warning = string.Empty;
+            if (probe.Irregular) {
+                warning = hasCompat
+                    ? "源片帧间隔不规则，原画若卡顿可切换兼容档"
+                    : "源片帧间隔不规则，原画若卡顿可切换较低画质档";
+            }
+            var renditions = new List<object>(specs.Count);
+            foreach (HlsRenditionSpec spec in specs) {
+                renditions.Add(new {
+                    Key = spec.Key,
+                    Label = spec.Label,
+                    Width = spec.Width,
+                    Height = spec.Height,
+                    BitrateKbps = spec.BitrateKbps,
+                    PlaylistUrl = $"/hls/{dataId.ToString(CultureInfo.InvariantCulture)}/{spec.Key}/playlist.m3u8",
+                    Codec = spec.Codec,
+                    Tier = spec.Tier,
+                    FallbackKey = spec.FallbackKey
+                });
+            }
+            return new JObject {
+                ["Width"] = probe.DisplayWidth,
+                ["Height"] = probe.DisplayHeight,
+                ["BitrateKbps"] = probe.BitrateKbps,
+                ["Warning"] = warning,
+                ["Renditions"] = JArray.FromObject(renditions)
+            };
+        }
+
+        private static string QuoteProcessArgument(string value)
+        {
+            if (value == null)
+                value = string.Empty;
+            var sb = new StringBuilder(value.Length + 2);
+            sb.Append('"');
+            int backslashes = 0;
+            foreach (char c in value) {
+                if (c == '\\') {
+                    backslashes++;
+                } else if (c == '"') {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                } else {
+                    if (backslashes > 0) {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0)
+                sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        private static string SanitizeHlsLog(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return string.Empty;
+            string oneLine = text.Replace("\r", " ").Replace("\n", " ").Trim();
+            if (oneLine.Length > 320)
+                oneLine = oneLine.Substring(0, 320);
+            return oneLine;
+        }
+
+        private static int EnsureHlsEncoder(string ffmpeg)
+        {
+            DateTime now = DateTime.UtcNow;
+            lock (HlsEncoderLock) {
+                if (_HlsEncoderChoice == 1) {
+                    // 已确认 NVENC 可用；后续失败会通过冷却切到 libx264，而不是在这里等待。
+                    return 1;
+                }
+                if (_HlsNvencCooldownUntilUtc > now) {
+                    // 冷却期内直接使用 libx264；到期后的首个调用在锁内单飞重新探测。
+                    _HlsEncoderChoice = 2;
+                    return 2;
+                }
+
+                // 必须实际编码一次，不能只看 -encoders 列表。每次冷却到期允许单飞重探。
+                string args = "-hide_banner -loglevel error -nostdin -f lavfi -i color=c=black:s=256x144:r=24 "
+                    + "-t 0.25 -an -c:v h264_nvenc -preset p4 -rc vbr -b:v 300k -maxrate 300k -f null NUL";
+                bool ok = false;
+                string stdout = string.Empty, stderr = string.Empty;
+                try {
+                    bool ran = RunProcessWithTimeout(ffmpeg, args, 5000, out stdout, out stderr);
+                    ok = ran && string.IsNullOrWhiteSpace(stderr);
+                } catch (Exception ex) {
+                    stderr = ex.Message;
+                }
+                if (ok) {
+                    _HlsEncoderChoice = 1;
+                    _HlsNvencCooldownUntilUtc = DateTime.MinValue;
+                    App.Logger?.Info("LAN HLS encoder: h264_nvenc (probe encode ok)");
+                } else {
+                    _HlsEncoderChoice = 2;
+                    _HlsNvencCooldownUntilUtc = now.AddSeconds(HlsNvencCooldownSeconds);
+                    App.Logger?.Warn("LAN HLS encoder: libx264 (h264_nvenc probe failed, cooldown="
+                        + HlsNvencCooldownSeconds.ToString(CultureInfo.InvariantCulture)
+                        + "s: " + SanitizeHlsLog(stderr) + ")");
+                }
+                return _HlsEncoderChoice;
+            }
+        }
+
+        /// <summary>
+        /// 仅编码器瞬时失败（非取消/非超时/非输出超限）调用：切 libx264 并进入有界冷却；
+        /// 冷却到期后下一次 EnsureHlsEncoder 单飞重探，成功即可恢复 NVENC。
+        /// </summary>
+        private static void CooldownHlsNvenc(string reason)
+        {
+            lock (HlsEncoderLock) {
+                _HlsEncoderChoice = 2;
+                _HlsNvencCooldownUntilUtc = DateTime.UtcNow.AddSeconds(HlsNvencCooldownSeconds);
+                App.Logger?.Warn("LAN HLS NVENC 暂时降级 libx264，cool-down="
+                    + HlsNvencCooldownSeconds.ToString(CultureInfo.InvariantCulture)
+                    + "s reason=" + SanitizeHlsLog(reason));
+            }
+        }
+
+        private static bool ProbeAv1NvencCapability(string ffmpeg)
+        {
+            try {
+                string args = "-hide_banner -loglevel error -nostdin -f lavfi -i color=c=black:s=256x144:r=24 "
+                    + "-t 0.25 -an -c:v av1_nvenc -preset p4 -rc vbr -b:v 300k -maxrate 300k -f null NUL";
+                string stdout = string.Empty, stderr = string.Empty;
+                bool ran = RunProcessWithTimeout(ffmpeg, args, HlsProbeTimeoutMs, out stdout, out stderr);
+                return ran && string.IsNullOrWhiteSpace(stderr);
+            } catch {
+                return false;
+            }
+        }
+
+        /// <summary>全局单飞实编码探测 av1_nvenc；失败永远不广告 AV1，不接触任何源文件。</summary>
+        private static bool IsAv1HlsAvailable()
+        {
+            Task<bool> task = null;
+            lock (HlsAv1Lock) {
+                if (DateTime.UtcNow < _HlsAv1CooldownUntilUtc)
+                    return false;
+                if (_HlsAv1CapabilityProbed)
+                    return _HlsAv1CapabilityAvailable;
+                if (_HlsAv1ProbeTask == null) {
+                    string ffmpeg = ResolveHlsFFmpegPath();
+                    if (string.IsNullOrEmpty(ffmpeg)) {
+                        _HlsAv1CapabilityProbed = true;
+                        _HlsAv1CapabilityAvailable = false;
+                        return false;
+                    }
+                    _HlsAv1ProbeTask = Task.Run(() => ProbeAv1NvencCapability(ffmpeg));
+                }
+                task = _HlsAv1ProbeTask;
+            }
+            bool ok = false;
+            try { ok = task.GetAwaiter().GetResult(); } catch { ok = false; }
+            lock (HlsAv1Lock) {
+                if (object.ReferenceEquals(_HlsAv1ProbeTask, task)) {
+                    _HlsAv1ProbeTask = null;
+                    _HlsAv1CapabilityProbed = true;
+                    _HlsAv1CapabilityAvailable = ok;
+                    if (ok) {
+                        _HlsAv1CooldownUntilUtc = DateTime.MinValue;
+                        App.Logger?.Info("LAN HLS AV1: av1_nvenc available (probe encode ok)");
+                    } else {
+                        App.Logger?.Warn("LAN HLS AV1: unavailable (av1_nvenc probe failed)");
+                    }
+                }
+                if (DateTime.UtcNow < _HlsAv1CooldownUntilUtc)
+                    return false;
+                return _HlsAv1CapabilityAvailable;
+            }
+        }
+
+        private void MarkAv1RuntimeFailure(string reason)
+        {
+            lock (HlsAv1Lock) {
+                _HlsAv1CooldownUntilUtc = DateTime.UtcNow.AddSeconds(HlsAv1CooldownSeconds);
+                _HlsAv1CapabilityProbed = false;
+                _HlsAv1CapabilityAvailable = false;
+                Interlocked.Increment(ref _HlsStatAv1Failures);
+                App.Logger?.Warn("LAN HLS AV1 暂时不可用，cool-down="
+                    + HlsAv1CooldownSeconds.ToString(CultureInfo.InvariantCulture)
+                    + "s reason=" + SanitizeHlsLog(reason));
+            }
+        }
+
+        private static void GetAv1Status(out bool available, out bool known, out long cooldownRemaining)
+        {
+            lock (HlsAv1Lock) {
+                cooldownRemaining = Math.Max(0,
+                    (long)Math.Ceiling((_HlsAv1CooldownUntilUtc - DateTime.UtcNow).TotalSeconds));
+                known = _HlsAv1CapabilityProbed;
+                available = _HlsAv1CapabilityAvailable && cooldownRemaining <= 0;
+            }
+        }
+
+        private static string BuildHlsFfmpegArgs(string sourcePath, HlsProbeResult probe,
+            HlsRenditionSpec spec, double start, double encodeDuration, int encoder)
+        {
+            CultureInfo inv = CultureInfo.InvariantCulture;
+            double fps = (double)probe.FpsNum / probe.FpsDen;
+            int gop = Math.Max(1, (int)Math.Round(fps * HlsSegmentSeconds, MidpointRounding.AwayFromZero));
+            string gopText = gop.ToString(inv);
+            string bitrate = spec.BitrateKbps.ToString(inv) + "k";
+            string maxrate = bitrate;
+            string bufsize = (spec.BitrateKbps * 2).ToString(inv) + "k";
+            // 不重置视频/音频时间轴：输入 -ss 后 ffmpeg 留下的真实相对 PTS 必须保留
+            // （跨段帧间隙的首帧晚到、源音轨晚起/跨轨偏移都靠它）。显式 fps 滤镜负责 CFR，
+            // 后面用 -fps_mode passthrough 防止 CLI 再次按 0 起点做 CFR 重定时把首帧提前。
+            string filter = "fps=" + probe.FpsNum.ToString(inv) + "/" + probe.FpsDen.ToString(inv)
+                + ":round=near,scale=" + spec.Width.ToString(inv) + ":" + spec.Height.ToString(inv)
+                + ":flags=bicubic,setsar=1";
+
+            var args = new StringBuilder(640);
+            args.Append("-hide_banner -loglevel error -nostdin -ss ")
+                .Append(start.ToString("0.000000", inv))
+                .Append(" -i ").Append(QuoteProcessArgument(sourcePath))
+                .Append(" -t ").Append(encodeDuration.ToString("0.000000", inv))
+                .Append(" -map 0:v:0");
+            if (probe.HasAudio)
+                args.Append(" -map 0:a:0?");
+            args.Append(" -sn -dn -vf ").Append(filter)
+                .Append(" -fps_mode passthrough ");
+
+            if (encoder == 1) {
+                args.Append("-c:v h264_nvenc -preset p4 -tune hq -rc vbr ")
+                    .Append("-b:v ").Append(bitrate)
+                    .Append(" -maxrate ").Append(maxrate)
+                    .Append(" -bufsize ").Append(bufsize)
+                    .Append(" -profile:v high -pix_fmt yuv420p -g ").Append(gopText)
+                    .Append(" -bf 2 -force_key_frames expr:eq(t,0) -forced-idr 1");
+            } else {
+                args.Append("-c:v libx264 -preset veryfast -profile:v high -pix_fmt yuv420p ")
+                    .Append("-b:v ").Append(bitrate)
+                    .Append(" -maxrate ").Append(maxrate)
+                    .Append(" -bufsize ").Append(bufsize)
+                    .Append(" -g ").Append(gopText)
+                    .Append(" -keyint_min ").Append(gopText)
+                    .Append(" -sc_threshold 0 -flags +cgop -force_key_frames expr:eq(t,0)");
+            }
+
+            if (probe.HasAudio)
+                args.Append(" -c:a aac -b:a 128k -ar 48000 -ac 2");
+            // 全局统一 lead=0.5s：MPEG-TS 绝对 PTS = start + 0.5 + 源内真实相对 PTS。
+            // 保留每轨相对偏移（包括音频晚起与 AAC priming），不再逐流归零；DTS/PTS 仍为正。
+            args.Append(" -muxdelay 0 -muxpreload 0 -output_ts_offset ")
+                .Append((start + HlsTimestampLeadSeconds).ToString("0.000000", inv))
+                .Append(" -f mpegts pipe:1");
+            return args.ToString();
+        }
+
+        private static string BuildAv1HlsFfmpegArgs(string sourcePath, HlsProbeResult probe,
+            HlsRenditionSpec spec, double start, double encodeDuration)
+        {
+            CultureInfo inv = CultureInfo.InvariantCulture;
+            double fps = (double)probe.FpsNum / probe.FpsDen;
+            int gop = Math.Max(1, (int)Math.Round(fps * HlsSegmentSeconds, MidpointRounding.AwayFromZero));
+            string gopText = gop.ToString(inv);
+            string bitrate = spec.BitrateKbps.ToString(inv) + "k";
+            string bufsize = (spec.BitrateKbps * 2).ToString(inv) + "k";
+            string filter = "fps=" + probe.FpsNum.ToString(inv) + "/" + probe.FpsDen.ToString(inv)
+                + ":round=near,scale=" + spec.Width.ToString(inv) + ":" + spec.Height.ToString(inv)
+                + ":flags=bicubic,setsar=1";
+            var args = new StringBuilder(720);
+            args.Append("-hide_banner -loglevel error -nostdin -ss ")
+                .Append(start.ToString("0.000000", inv))
+                .Append(" -i ").Append(QuoteProcessArgument(sourcePath))
+                .Append(" -t ").Append(encodeDuration.ToString("0.000000", inv))
+                .Append(" -map 0:v:0");
+            if (probe.HasAudio)
+                args.Append(" -map 0:a:0?");
+            args.Append(" -sn -dn -vf ").Append(filter)
+                .Append(" -fps_mode passthrough ")
+                .Append("-c:v av1_nvenc -preset p4 -rc vbr -b:v ").Append(bitrate)
+                .Append(" -maxrate ").Append(bitrate)
+                .Append(" -bufsize ").Append(bufsize)
+                .Append(" -pix_fmt yuv420p -g ").Append(gopText)
+                .Append(" -keyint_min ").Append(gopText)
+                .Append(" -force_key_frames expr:eq(t,0)");
+            if (probe.HasAudio)
+                args.Append(" -c:a aac -b:a 128k -ar 48000 -ac 2");
+            // 每段独立输出 fragmented MP4；绝对 tfdt 由服务端按 moov/mdhd timescale 写入，
+            // 不依赖 ffmpeg 的 MP4 -output_ts_offset（实测该 muxer 会把两轨起点都归一成 0）。
+            args.Append(" -muxdelay 0 -muxpreload 0 -movflags empty_moov+default_base_moof+frag_keyframe -f mp4 pipe:1");
+            return args.ToString();
+        }
+
+        private sealed class Av1Fmp4Parts
+        {
+            public byte[] Init;
+            public byte[] Media;
+        }
+
+        private sealed class Av1Box
+        {
+            public string Type;
+            public int Offset;
+            public int HeaderSize;
+            public int Size;
+        }
+
+        private static uint Av1ReadU32(byte[] data, int offset)
+        {
+            return ((uint)data[offset] << 24) | ((uint)data[offset + 1] << 16)
+                | ((uint)data[offset + 2] << 8) | data[offset + 3];
+        }
+
+        private static ulong Av1ReadU64(byte[] data, int offset)
+        {
+            return ((ulong)Av1ReadU32(data, offset) << 32) | Av1ReadU32(data, offset + 4);
+        }
+
+        private static void Av1WriteU32(byte[] data, int offset, uint value)
+        {
+            data[offset] = (byte)(value >> 24);
+            data[offset + 1] = (byte)(value >> 16);
+            data[offset + 2] = (byte)(value >> 8);
+            data[offset + 3] = (byte)value;
+        }
+
+        private static void Av1WriteU64(byte[] data, int offset, ulong value)
+        {
+            Av1WriteU32(data, offset, (uint)(value >> 32));
+            Av1WriteU32(data, offset + 4, (uint)value);
+        }
+
+        private static bool Av1ReadBoxes(byte[] data, int start, int end, List<Av1Box> boxes, out string error)
+        {
+            error = null;
+            int pos = start;
+            while (pos + 8 <= end) {
+                uint size32 = Av1ReadU32(data, pos);
+                string type = Encoding.ASCII.GetString(data, pos + 4, 4);
+                int header = 8;
+                long size = size32;
+                if (size32 == 1) {
+                    if (pos + 16 > end) { error = "truncated extended box"; return false; }
+                    ulong size64 = Av1ReadU64(data, pos + 8);
+                    if (size64 > (ulong)int.MaxValue) { error = "box too large"; return false; }
+                    size = (long)size64;
+                    header = 16;
+                } else if (size32 == 0) {
+                    size = end - pos;
+                }
+                if (size < header || pos + size > end) {
+                    error = "invalid box size";
+                    return false;
+                }
+                boxes.Add(new Av1Box { Type = type, Offset = pos, HeaderSize = header, Size = (int)size });
+                pos += (int)size;
+            }
+            if (pos != end) {
+                error = "trailing bytes after boxes";
+                return false;
+            }
+            return boxes.Count > 0;
+        }
+
+        private static bool Av1ContainsAscii(byte[] data, int start, int length, string ascii)
+        {
+            if (data == null || start < 0 || length <= 0 || start + length > data.Length || string.IsNullOrEmpty(ascii))
+                return false;
+            for (int i = start; i <= start + length - ascii.Length; i++) {
+                bool match = true;
+                for (int j = 0; j < ascii.Length; j++) {
+                    if (data[i + j] != (byte)ascii[j]) { match = false; break; }
+                }
+                if (match) return true;
+            }
+            return false;
+        }
+
+        private static bool TryParseAv1Init(byte[] init, out Dictionary<uint, uint> timescales, out string error)
+        {
+            timescales = new Dictionary<uint, uint>();
+            error = null;
+            if (init == null || init.Length < 16) { error = "init too short"; return false; }
+            List<Av1Box> top;
+            string boxErr;
+            top = new List<Av1Box>();
+            if (!Av1ReadBoxes(init, 0, init.Length, top, out boxErr)) { error = "init boxes: " + boxErr; return false; }
+            if (top.Count != 2 || top[0].Type != "ftyp" || top[1].Type != "moov") {
+                error = "init must be ftyp+moov";
+                return false;
+            }
+            Av1Box moov = top[1];
+            int mb = moov.Offset + moov.HeaderSize;
+            int me = moov.Offset + moov.Size;
+            if (!Av1ContainsAscii(init, mb, me - mb, "av01") || !Av1ContainsAscii(init, mb, me - mb, "av1C")) {
+                error = "av01/av1C missing from init";
+                return false;
+            }
+            var moovChildren = new List<Av1Box>();
+            if (!Av1ReadBoxes(init, mb, me, moovChildren, out boxErr)) { error = "moov children: " + boxErr; return false; }
+            bool hasVideo = false;
+            bool hasAudio = false;
+            foreach (Av1Box child in moovChildren) {
+                if (child.Type != "trak") continue;
+                uint trackId = 0, timescale = 0;
+                string handler = string.Empty;
+                var trakChildren = new List<Av1Box>();
+                if (!Av1ReadBoxes(init, child.Offset + child.HeaderSize, child.Offset + child.Size,
+                    trakChildren, out boxErr)) { error = "trak children: " + boxErr; return false; }
+                foreach (Av1Box tc in trakChildren) {
+                    int tb = tc.Offset + tc.HeaderSize;
+                    int te = tc.Offset + tc.Size;
+                    if (tc.Type == "tkhd" && te - tb >= 24) {
+                        int version = init[tb];
+                        int idOff = tb + (version == 1 ? 20 : 12);
+                        if (idOff + 4 <= te) trackId = Av1ReadU32(init, idOff);
+                    } else if (tc.Type == "mdia") {
+                        var mdiaChildren = new List<Av1Box>();
+                        if (!Av1ReadBoxes(init, tb, te, mdiaChildren, out boxErr)) { error = "mdia children: " + boxErr; return false; }
+                        foreach (Av1Box mc in mdiaChildren) {
+                            int cb = mc.Offset + mc.HeaderSize;
+                            int ce = mc.Offset + mc.Size;
+                            if (mc.Type == "mdhd" && ce - cb >= 20) {
+                                int version = init[cb];
+                                int tsOff = cb + (version == 1 ? 20 : 12);
+                                if (tsOff + 4 <= ce) timescale = Av1ReadU32(init, tsOff);
+                            } else if (mc.Type == "hdlr" && ce - cb >= 12) {
+                                handler = Encoding.ASCII.GetString(init, cb + 8, 4);
+                            }
+                        }
+                    }
+                }
+                if (trackId == 0 || timescale == 0 || (handler != "vide" && handler != "soun")) {
+                    error = "invalid track header";
+                    return false;
+                }
+                if (handler == "vide") hasVideo = true;
+                if (handler == "soun") hasAudio = true;
+                timescales[trackId] = timescale;
+            }
+            if (!hasVideo) { error = "no video track in init"; return false; }
+            if (hasAudio && !Av1ContainsAscii(init, mb, me - mb, "mp4a")) {
+                error = "audio sample entry missing";
+                return false;
+            }
+            return timescales.Count > 0;
+        }
+
+        private static bool TryValidateAv1Init(byte[] init, out string error)
+        {
+            Dictionary<uint, uint> timescales;
+            return TryParseAv1Init(init, out timescales, out error);
+        }
+
+        private static bool TryPatchAv1MoofTfdt(byte[] moof, Dictionary<uint, uint> timescales,
+            double absoluteStart, out string error)
+        {
+            error = null;
+            var top = new List<Av1Box>();
+            if (!Av1ReadBoxes(moof, 0, moof.Length, top, out error) || top.Count != 1 || top[0].Type != "moof") {
+                if (string.IsNullOrEmpty(error)) error = "media is not a single moof";
+                return false;
+            }
+            Av1Box moofBox = top[0];
+            var children = new List<Av1Box>();
+            if (!Av1ReadBoxes(moof, moofBox.Offset + moofBox.HeaderSize, moofBox.Offset + moofBox.Size,
+                children, out error)) return false;
+            int patched = 0;
+            foreach (Av1Box traf in children) {
+                if (traf.Type != "traf") continue;
+                var tchildren = new List<Av1Box>();
+                if (!Av1ReadBoxes(moof, traf.Offset + traf.HeaderSize, traf.Offset + traf.Size,
+                    tchildren, out error)) return false;
+                uint trackId = 0;
+                Av1Box tfdt = null;
+                foreach (Av1Box tc in tchildren) {
+                    int tb = tc.Offset + tc.HeaderSize;
+                    if (tc.Type == "tfhd" && tc.Size - tc.HeaderSize >= 8)
+                        trackId = Av1ReadU32(moof, tb + 4);
+                    else if (tc.Type == "tfdt")
+                        tfdt = tc;
+                }
+                if (trackId == 0 || tfdt == null) { error = "traf missing tfhd/tfdt"; return false; }
+                uint timescale;
+                if (!timescales.TryGetValue(trackId, out timescale) || timescale == 0) {
+                    error = "traf track missing from init";
+                    return false;
+                }
+                int body = tfdt.Offset + tfdt.HeaderSize;
+                int payload = tfdt.Size - tfdt.HeaderSize;
+                if (payload < 8 || body + payload > moof.Length) { error = "bad tfdt"; return false; }
+                int version = moof[body];
+                ulong oldValue;
+                if (version == 0) {
+                    if (payload < 8) { error = "short tfdt v0"; return false; }
+                    oldValue = Av1ReadU32(moof, body + 4);
+                } else if (version == 1) {
+                    if (payload < 12) { error = "short tfdt v1"; return false; }
+                    oldValue = Av1ReadU64(moof, body + 4);
+                } else {
+                    error = "unsupported tfdt version";
+                    return false;
+                }
+                long absoluteTicks = (long)Math.Round(absoluteStart * timescale, MidpointRounding.AwayFromZero);
+                if (absoluteTicks < 0) { error = "negative tfdt"; return false; }
+                ulong newValue = (ulong)absoluteTicks + oldValue;
+                if (version == 0) {
+                    if (newValue > uint.MaxValue) { error = "tfdt v0 overflow"; return false; }
+                    Av1WriteU32(moof, body + 4, (uint)newValue);
+                } else {
+                    Av1WriteU64(moof, body + 4, newValue);
+                }
+                patched++;
+            }
+            if (patched == 0) { error = "no traf in moof"; return false; }
+            return true;
+        }
+
+        private static bool IsValidAv1InitBytes(byte[] bytes, out string error)
+        {
+            return TryValidateAv1Init(bytes, out error);
+        }
+
+        private static bool IsValidAv1MediaBytes(byte[] bytes, out string error)
+        {
+            error = null;
+            if (bytes == null || bytes.Length < 16) { error = "media too short"; return false; }
+            var boxes = new List<Av1Box>();
+            if (!Av1ReadBoxes(bytes, 0, bytes.Length, boxes, out error)) return false;
+            return boxes.Count >= 2 && boxes[0].Type == "moof"
+                && boxes[boxes.Count - 1].Type == "mdat";
+        }
+
+        private static bool TrySplitAv1Fmp4(byte[] raw, double absoluteStart,
+            out Av1Fmp4Parts parts, out string error)
+        {
+            parts = null;
+            error = null;
+            if (raw == null || raw.Length < 24) { error = "raw fmp4 too short"; return false; }
+            var boxes = new List<Av1Box>();
+            if (!Av1ReadBoxes(raw, 0, raw.Length, boxes, out error)) return false;
+            bool seenFtyp = false, seenMoov = false, seenMoof = false, seenMdat = false;
+            int moovOffset = -1, moovSize = 0;
+            int ftypOffset = -1, ftypSize = 0;
+            Av1Box moofBox = null;
+            Av1Box mdatBox = null;
+            foreach (Av1Box box in boxes) {
+                if (box.Type == "ftyp") {
+                    if (ftypOffset >= 0 || seenMoov) { error = "duplicate/late ftyp"; return false; }
+                    ftypOffset = box.Offset; ftypSize = box.Size; seenFtyp = true;
+                } else if (box.Type == "moov") {
+                    if (!seenFtyp || seenMoov) { error = "invalid moov order"; return false; }
+                    if (moovOffset >= 0) { error = "duplicate moov"; return false; }
+                    moovOffset = box.Offset; moovSize = box.Size; seenMoov = true;
+                } else if (box.Type == "moof") {
+                    if (!seenFtyp || !seenMoov || seenMoof) { error = "invalid moof count/order"; return false; }
+                    seenMoof = true; moofBox = box;
+                } else if (box.Type == "mdat") {
+                    if (!seenMoof || seenMdat) { error = "invalid mdat count/order"; return false; }
+                    seenMdat = true; mdatBox = box;
+                } else if (box.Type == "mfra") {
+                    // 非流式索引没有意义，丢弃。
+                } else {
+                    error = "unexpected top-level box " + box.Type;
+                    return false;
+                }
+            }
+            if (!seenFtyp || !seenMoov || !seenMoof || !seenMdat || moofBox == null || mdatBox == null) {
+                error = "incomplete fragmented mp4";
+                return false;
+            }
+            if (moofBox.Offset + moofBox.Size > mdatBox.Offset) {
+                error = "moof overlaps mdat";
+                return false;
+            }
+            byte[] init = new byte[ftypSize + moovSize];
+            Buffer.BlockCopy(raw, ftypOffset, init, 0, ftypSize);
+            Buffer.BlockCopy(raw, moovOffset, init, ftypSize, moovSize);
+            Dictionary<uint, uint> timescales;
+            if (!TryParseAv1Init(init, out timescales, out error)) return false;
+            byte[] moof = new byte[moofBox.Size];
+            Buffer.BlockCopy(raw, moofBox.Offset, moof, 0, moofBox.Size);
+            if (!TryPatchAv1MoofTfdt(moof, timescales, absoluteStart, out error)) return false;
+            byte[] media = new byte[moof.Length + mdatBox.Size];
+            Buffer.BlockCopy(moof, 0, media, 0, moof.Length);
+            Buffer.BlockCopy(raw, mdatBox.Offset, media, moof.Length, mdatBox.Size);
+            parts = new Av1Fmp4Parts { Init = init, Media = media };
+            return true;
+        }
+
+        private static HlsStdoutCapture ReadHlsStdout(Stream stream, int maxBytes)
+        {
+            var capture = new HlsStdoutCapture();
+            using (var ms = new MemoryStream()) {
+                byte[] buffer = new byte[64 * 1024];
+                int read;
+                while ((read = stream.Read(buffer, 0, buffer.Length)) > 0) {
+                    if (ms.Length + read > maxBytes) {
+                        capture.Overflow = true;
+                    } else {
+                        ms.Write(buffer, 0, read);
+                    }
+                }
+                capture.Data = ms.ToArray();
+            }
+            return capture;
+        }
+
+        private static string ReadHlsStderrTail(StreamReader reader)
+        {
+            var tail = new StringBuilder();
+            char[] buffer = new char[2048];
+            int read;
+            while ((read = reader.Read(buffer, 0, buffer.Length)) > 0) {
+                tail.Append(buffer, 0, read);
+                if (tail.Length > 8192)
+                    tail.Remove(0, tail.Length - 8192);
+            }
+            return tail.ToString();
+        }
+
+        /// <summary>
+        /// 启动一个转码子进程，持续排空 stdout/stderr，超时或服务停止时 Kill 并回收。
+        /// stdout 收集上限 32MB；超限仍继续排空但结果标失败，避免管道写满把进程憋死。
+        /// </summary>
+        private static async Task<HlsProcessOutcome> RunHlsProcessAsync(string exe, string args,
+            int timeoutMs, int maxOutputBytes, CancellationToken token)
+        {
+            var outcome = new HlsProcessOutcome();
+            var psi = new ProcessStartInfo {
+                FileName = exe,
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+
+            using (var process = new Process { StartInfo = psi }) {
+                try {
+                    if (!process.Start()) {
+                        outcome.ErrorText = "process start failed";
+                        return outcome;
+                    }
+                } catch (Exception ex) {
+                    outcome.ErrorText = ex.Message;
+                    return outcome;
+                }
+
+                Task<HlsStdoutCapture> stdoutTask = Task.Run(
+                    () => ReadHlsStdout(process.StandardOutput.BaseStream, maxOutputBytes));
+                Task<string> stderrTask = Task.Run(() => ReadHlsStderrTail(process.StandardError));
+                var elapsed = Stopwatch.StartNew();
+                bool killed = false;
+
+                try {
+                    while (!process.HasExited) {
+                        if (token.IsCancellationRequested) {
+                            outcome.Canceled = true;
+                            killed = true;
+                            break;
+                        }
+                        if (elapsed.ElapsedMilliseconds >= timeoutMs) {
+                            outcome.TimedOut = true;
+                            killed = true;
+                            break;
+                        }
+                        await Task.Delay(20).ConfigureAwait(false);
+                    }
+                } catch (Exception ex) {
+                    outcome.ErrorText = ex.Message;
+                    killed = true;
+                }
+
+                if (killed || !process.HasExited) {
+                    try {
+                        if (!process.HasExited)
+                            process.Kill();
+                    } catch { }
+                    try { process.WaitForExit(3000); } catch { }
+                }
+                if (!killed && process.HasExited && token.IsCancellationRequested)
+                    outcome.Canceled = true;
+
+                Task both = Task.WhenAll(stdoutTask, stderrTask);
+                try {
+                    if (await Task.WhenAny(both, Task.Delay(3000)).ConfigureAwait(false) == both)
+                        await both.ConfigureAwait(false);
+                    else
+                        outcome.ErrorText = "process output drain timeout";
+                } catch (Exception ex) {
+                    if (string.IsNullOrEmpty(outcome.ErrorText))
+                        outcome.ErrorText = ex.Message;
+                }
+
+                HlsStdoutCapture stdout = stdoutTask.Status == TaskStatus.RanToCompletion
+                    ? stdoutTask.Result : null;
+                string stderr = stderrTask.Status == TaskStatus.RanToCompletion
+                    ? stderrTask.Result : string.Empty;
+                outcome.Overflow = stdout != null && stdout.Overflow;
+                if (stdout != null && !stdout.Overflow && stdout.Data != null)
+                    outcome.Output = stdout.Data;
+
+                bool exited = false;
+                try { exited = process.HasExited; } catch { }
+                int exitCode = -1;
+                if (exited) {
+                    try { exitCode = process.ExitCode; } catch { }
+                }
+                if (outcome.Canceled || outcome.TimedOut) {
+                    outcome.Success = false;
+                } else if (!exited) {
+                    outcome.Success = false;
+                    if (string.IsNullOrEmpty(outcome.ErrorText))
+                        outcome.ErrorText = "process did not exit";
+                } else {
+                    outcome.Success = exitCode == 0 && !outcome.Overflow
+                        && outcome.Output != null && outcome.Output.Length > 0;
+                    if (!outcome.Success && string.IsNullOrEmpty(outcome.ErrorText)) {
+                        outcome.ErrorText = outcome.Overflow
+                            ? "segment exceeds size cap"
+                            : ("exit=" + exitCode.ToString(CultureInfo.InvariantCulture)
+                                + (string.IsNullOrEmpty(stderr) ? string.Empty : " " + stderr));
+                    }
+                }
+
+                try {
+                    if (!process.HasExited)
+                        process.Kill();
+                } catch { }
+                return outcome;
+            }
+        }
+
+        private async Task<byte[]> TranscodeHlsSegmentAsync(long dataId, string sourcePath,
+            HlsProbeResult probe, HlsRenditionSpec spec, int index, CancellationToken token)
+        {
+            double start = index * HlsSegmentSeconds;
+            int segmentCount = GetHlsSegmentCount(probe.DurationSeconds);
+            double segmentDuration = Math.Min(HlsSegmentSeconds, probe.DurationSeconds - start);
+            if (segmentDuration <= 0)
+                throw new InvalidOperationException("empty segment");
+            double encodeDuration = segmentDuration;
+            if (index == segmentCount - 1) {
+                // 片尾仅剩几毫秒时也给它至少一帧的编码窗口，清单 EXTINF 仍按真实剩余时长。
+                double oneFrame = (double)probe.FpsDen / probe.FpsNum;
+                encodeDuration = Math.Min(HlsSegmentSeconds, Math.Max(segmentDuration, oneFrame + 0.002));
+            }
+
+            bool gateTaken = false;
+            var queueWatch = Stopwatch.StartNew();
+            Interlocked.Increment(ref _HlsStatQueueWaiters);
+            try {
+                bool entered = false;
+                try {
+                    entered = await HlsTranscodeGate.WaitAsync(HlsQueueTimeoutMs, token).ConfigureAwait(false);
+                } finally {
+                    Interlocked.Decrement(ref _HlsStatQueueWaiters);
+                    long waitMs = queueWatch.ElapsedMilliseconds;
+                    Interlocked.Add(ref _HlsStatQueueWaitMsTotal, waitMs);
+                    Interlocked.Increment(ref _HlsStatQueueWaitCount);
+                    HlsUpdateMax(ref _HlsStatQueueWaitMsMax, waitMs);
+                }
+                if (!entered) {
+                    Interlocked.Increment(ref _HlsStatQueueTimeouts);
+                    throw new TimeoutException("transcoder busy");
+                }
+                gateTaken = true;
+
+                Interlocked.Increment(ref _HlsStatActiveEncodes);
+                var encodeWatch = Stopwatch.StartNew();
+                try {
+                    string ffmpeg = ResolveHlsFFmpegPath();
+                    if (string.IsNullOrEmpty(ffmpeg))
+                        throw new InvalidOperationException("hls ffmpeg unavailable");
+
+                    int encoder = EnsureHlsEncoder(ffmpeg);
+                    // 占用转码槽后的单段总预算固定 60s：包含首次 NVENC 探测、NVENC 失败后的
+                    // libx264 回退，以及编码失败后的输出排空/回收；排队 15s 在该预算之外。
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        token.ThrowIfCancellationRequested();
+                        int remainingMs = HlsSegmentTimeoutMs - (int)encodeWatch.ElapsedMilliseconds;
+                        if (remainingMs <= 0) {
+                            Interlocked.Increment(ref _HlsStatTotalTimeouts);
+                            throw new HlsSegmentTimeoutException();
+                        }
+                        string args = BuildHlsFfmpegArgs(sourcePath, probe, spec, start, encodeDuration, encoder);
+                        HlsProcessOutcome result = await RunHlsProcessAsync(ffmpeg, args,
+                            remainingMs, HlsMaxOutputBytes, token).ConfigureAwait(false);
+                        if (result.Success) {
+                            if (encoder == 1)
+                                Interlocked.Increment(ref _HlsStatEncNvenc);
+                            else
+                                Interlocked.Increment(ref _HlsStatEncX264);
+                            Interlocked.Add(ref _HlsStatOutputBytes, result.Output.Length);
+                            return result.Output;
+                        }
+
+                        if (result.Canceled || token.IsCancellationRequested)
+                            throw new OperationCanceledException(token);
+
+                        if (result.TimedOut) {
+                            // 总预算到期：下层已 Kill 并 WaitForExit。超时不是 NVENC 故障证据，
+                            // 不改全局 encoder/冷却；不再启动第二段编码，保证总墙钟不叠加成双份预算。
+                            Interlocked.Increment(ref _HlsStatTotalTimeouts);
+                            App.Logger?.Warn("HLS 单段总时限到期：dataId="
+                                + dataId.ToString(CultureInfo.InvariantCulture)
+                                + " key=" + spec.Key
+                                + " seg=" + index.ToString(CultureInfo.InvariantCulture)
+                                + " encoder=" + (encoder == 1 ? "h264_nvenc" : "libx264"));
+                            throw new HlsSegmentTimeoutException();
+                        }
+
+                        string reason = result.Overflow
+                            ? "segment too large"
+                            : (result.ErrorText ?? "encoder failure");
+
+                        if (encoder == 1 && attempt == 0) {
+                            // 输出超限/取消不是 NVENC 故障证据；只有其余非超时编码失败才进入有界冷却。
+                            if (!result.Overflow) {
+                                CooldownHlsNvenc(reason);
+                            } else {
+                                App.Logger?.Warn("HLS NVENC 段输出超限，不降级全局 encoder，仅本次回退 libx264：dataId="
+                                    + dataId.ToString(CultureInfo.InvariantCulture)
+                                    + " key=" + spec.Key
+                                    + " seg=" + index.ToString(CultureInfo.InvariantCulture)
+                                    + " reason=" + SanitizeHlsLog(reason));
+                            }
+                            if (HlsSegmentTimeoutMs - (int)encodeWatch.ElapsedMilliseconds <= 0) {
+                                Interlocked.Increment(ref _HlsStatTotalTimeouts);
+                                throw new HlsSegmentTimeoutException();
+                            }
+                            Interlocked.Increment(ref _HlsStatFallbacks);
+                            encoder = 2;
+                            continue;
+                        }
+
+                        App.Logger?.Warn("HLS 段转码失败：dataId="
+                            + dataId.ToString(CultureInfo.InvariantCulture)
+                            + " key=" + spec.Key
+                            + " seg=" + index.ToString(CultureInfo.InvariantCulture)
+                            + " encoder=" + (encoder == 1 ? "h264_nvenc" : "libx264")
+                            + " reason=" + SanitizeHlsLog(reason));
+                        throw new InvalidOperationException("transcode failed");
+                    }
+                    throw new InvalidOperationException("transcode failed");
+                } finally {
+                    Interlocked.Decrement(ref _HlsStatActiveEncodes);
+                    long encodeMs = encodeWatch.ElapsedMilliseconds;
+                    Interlocked.Add(ref _HlsStatEncodeMsTotal, encodeMs);
+                    Interlocked.Increment(ref _HlsStatEncodeCount);
+                    HlsUpdateMax(ref _HlsStatEncodeMsMax, encodeMs);
+                }
+            } finally {
+                if (gateTaken)
+                    HlsTranscodeGate.Release();
+            }
+        }
+
+        private async Task<Av1Fmp4Parts> TranscodeHlsAv1SegmentRawAsync(long dataId, string sourcePath,
+            HlsProbeResult probe, HlsRenditionSpec spec, int index, CancellationToken token)
+        {
+            double start = index * HlsSegmentSeconds;
+            int segmentCount = GetHlsSegmentCount(probe.DurationSeconds);
+            double segmentDuration = Math.Min(HlsSegmentSeconds, probe.DurationSeconds - start);
+            if (segmentDuration <= 0)
+                throw new InvalidOperationException("empty segment");
+            double encodeDuration = segmentDuration;
+            if (index == segmentCount - 1) {
+                double oneFrame = (double)probe.FpsDen / probe.FpsNum;
+                encodeDuration = Math.Min(HlsSegmentSeconds, Math.Max(segmentDuration, oneFrame + 0.002));
+            }
+            bool gateTaken = false;
+            var queueWatch = Stopwatch.StartNew();
+            Interlocked.Increment(ref _HlsStatQueueWaiters);
+            try {
+                bool entered = false;
+                try {
+                    entered = await HlsTranscodeGate.WaitAsync(HlsQueueTimeoutMs, token).ConfigureAwait(false);
+                } finally {
+                    Interlocked.Decrement(ref _HlsStatQueueWaiters);
+                    long waitMs = queueWatch.ElapsedMilliseconds;
+                    Interlocked.Add(ref _HlsStatQueueWaitMsTotal, waitMs);
+                    Interlocked.Increment(ref _HlsStatQueueWaitCount);
+                    HlsUpdateMax(ref _HlsStatQueueWaitMsMax, waitMs);
+                }
+                if (!entered) {
+                    Interlocked.Increment(ref _HlsStatQueueTimeouts);
+                    throw new TimeoutException("transcoder busy");
+                }
+                gateTaken = true;
+                Interlocked.Increment(ref _HlsStatActiveEncodes);
+                var encodeWatch = Stopwatch.StartNew();
+                try {
+                    token.ThrowIfCancellationRequested();
+                    string ffmpeg = ResolveHlsFFmpegPath();
+                    if (string.IsNullOrEmpty(ffmpeg))
+                        throw new InvalidOperationException("hls ffmpeg unavailable");
+                    int remainingMs = HlsSegmentTimeoutMs - (int)encodeWatch.ElapsedMilliseconds;
+                    if (remainingMs <= 0) {
+                        Interlocked.Increment(ref _HlsStatTotalTimeouts);
+                        Interlocked.Increment(ref _HlsStatAv1TotalTimeouts);
+                        throw new HlsSegmentTimeoutException();
+                    }
+                    string args = BuildAv1HlsFfmpegArgs(sourcePath, probe, spec, start, encodeDuration);
+                    HlsProcessOutcome result = await RunHlsProcessAsync(ffmpeg, args,
+                        remainingMs, HlsMaxOutputBytes, token).ConfigureAwait(false);
+                    if (result.Success) {
+                        Av1Fmp4Parts parts;
+                        string splitError;
+                        if (!TrySplitAv1Fmp4(result.Output, start + HlsTimestampLeadSeconds,
+                            out parts, out splitError)) {
+                            MarkAv1RuntimeFailure("fmp4: " + splitError);
+                            App.Logger?.Warn("HLS AV1 fMP4 结构无效：dataId="
+                                + dataId.ToString(CultureInfo.InvariantCulture)
+                                + " key=" + spec.Key
+                                + " seg=" + index.ToString(CultureInfo.InvariantCulture)
+                                + " reason=" + SanitizeHlsLog(splitError));
+                            throw new InvalidOperationException("av1 fmp4 invalid");
+                        }
+                        Interlocked.Increment(ref _HlsStatAv1NvencOk);
+                        Interlocked.Add(ref _HlsStatOutputBytes, result.Output.Length);
+                        return parts;
+                    }
+                    if (result.Canceled || token.IsCancellationRequested)
+                        throw new OperationCanceledException(token);
+                    if (result.TimedOut) {
+                        Interlocked.Increment(ref _HlsStatTotalTimeouts);
+                        Interlocked.Increment(ref _HlsStatAv1TotalTimeouts);
+                        App.Logger?.Warn("HLS AV1 单段总时限到期：dataId="
+                            + dataId.ToString(CultureInfo.InvariantCulture)
+                            + " key=" + spec.Key
+                            + " seg=" + index.ToString(CultureInfo.InvariantCulture));
+                        throw new HlsSegmentTimeoutException();
+                    }
+                    string reason = result.Overflow
+                        ? "segment too large"
+                        : (result.ErrorText ?? "av1 encoder failure");
+                    MarkAv1RuntimeFailure(reason);
+                    App.Logger?.Warn("HLS AV1 段编码失败（无 CPU 回退）：dataId="
+                        + dataId.ToString(CultureInfo.InvariantCulture)
+                        + " key=" + spec.Key
+                        + " seg=" + index.ToString(CultureInfo.InvariantCulture)
+                        + " reason=" + SanitizeHlsLog(reason));
+                    throw new InvalidOperationException("av1 encode failed");
+                } finally {
+                    Interlocked.Decrement(ref _HlsStatActiveEncodes);
+                    long encodeMs = encodeWatch.ElapsedMilliseconds;
+                    Interlocked.Add(ref _HlsStatEncodeMsTotal, encodeMs);
+                    Interlocked.Increment(ref _HlsStatEncodeCount);
+                    HlsUpdateMax(ref _HlsStatEncodeMsMax, encodeMs);
+                }
+            } finally {
+                if (gateTaken)
+                    HlsTranscodeGate.Release();
+            }
+        }
+
+        private static string MakeAv1AssetCacheKey(long dataId, HlsProbeResult probe,
+            HlsRenditionSpec spec, int assetIndex)
+        {
+            string identity = GetHlsSourceIdentityForCache(probe);
+            return dataId.ToString(CultureInfo.InvariantCulture) + "|" + probe.Identity
+                + "|" + spec.Key + "|av1|fmp4|v1|"
+                + (assetIndex < 0 ? "init" : "seg-" + assetIndex.ToString(CultureInfo.InvariantCulture));
+        }
+
+        private static string GetHlsSourceIdentityForCache(HlsProbeResult probe)
+        {
+            return probe != null ? probe.Identity : string.Empty;
+        }
+
+        private byte[] EnsureCanonicalAv1Init(long dataId, HlsProbeResult probe, HlsRenditionSpec spec,
+            byte[] generatedInit)
+        {
+            string initKey = MakeAv1AssetCacheKey(dataId, probe, spec, -1);
+            lock (_HlsAv1InitLock) {
+                byte[] existing;
+                if (!TryGetHlsCachedSegment(initKey, out existing)) {
+                    if (TryGetHlsDiskEntry(initKey, ".mp4", 1, out existing))
+                        PutHlsCachedSegment(initKey, existing);
+                }
+                if (existing != null) {
+                    if (existing.Length != generatedInit.Length)
+                        throw new InvalidOperationException("AV1 init length mismatch");
+                    for (int i = 0; i < existing.Length; i++)
+                        if (existing[i] != generatedInit[i])
+                            throw new InvalidOperationException("AV1 init/av1C mismatch");
+                    return existing;
+                }
+                string error;
+                if (!IsValidAv1InitBytes(generatedInit, out error))
+                    throw new InvalidOperationException("AV1 init invalid: " + error);
+                PutHlsCachedSegment(initKey, generatedInit);
+                PutHlsDiskEntry(initKey, generatedInit, ".mp4");
+                return generatedInit;
+            }
+        }
+
+        private async Task<byte[]> TranscodeAndCacheAv1AssetAsync(string cacheKey,
+            long dataId, string sourcePath, HlsProbeResult probe, HlsRenditionSpec spec,
+            int assetIndex, CancellationToken token)
+        {
+            try {
+                Av1Fmp4Parts parts = await TranscodeHlsAv1SegmentRawAsync(dataId, sourcePath,
+                    probe, spec, assetIndex, token).ConfigureAwait(false);
+                try {
+                    EnsureCanonicalAv1Init(dataId, probe, spec, parts.Init);
+                } catch (Exception ex) {
+                    MarkAv1RuntimeFailure(ex.Message);
+                    throw new InvalidOperationException("av1 init consistency failed");
+                }
+                PutHlsCachedSegment(cacheKey, parts.Media);
+                PutHlsDiskEntry(cacheKey, parts.Media, ".m4s");
+                return parts.Media;
+            } catch (OperationCanceledException) {
+                Interlocked.Increment(ref _HlsStatCanceled);
+                Interlocked.Increment(ref _HlsStatAv1Canceled);
+                throw;
+            } catch {
+                Interlocked.Increment(ref _HlsStatFailed);
+                Interlocked.Increment(ref _HlsStatAv1Failed);
+                throw;
+            }
+        }
+
+        private async Task<byte[]> GetOrTranscodeHlsAv1AssetAsync(long dataId, string sourcePath,
+            HlsProbeResult probe, HlsRenditionSpec spec, int assetIndex, CancellationToken requestToken)
+        {
+            if (assetIndex < 0) {
+                // init 总是复用 seg-0 的同一 singleflight/缓存（冷启动并发也只编码一次，且 tfdt/media 来自同一实编码）；
+                // 段媒体完成后 canonical init 已由 worker 校验并写入同一 init 缓存键。
+                Interlocked.Increment(ref _HlsStatInitRequests);
+                Interlocked.Increment(ref _HlsStatAv1InitRequests);
+                requestToken.ThrowIfCancellationRequested();
+                await GetOrTranscodeHlsAv1AssetAsync(dataId, sourcePath, probe, spec, 0, requestToken)
+                    .ConfigureAwait(false);
+                string initCacheKey = MakeAv1AssetCacheKey(dataId, probe, spec, -1);
+                byte[] initBytes;
+                if (TryGetHlsCachedSegment(initCacheKey, out initBytes))
+                    return initBytes;
+                if (TryGetHlsDiskEntry(initCacheKey, ".mp4", 1, out initBytes)) {
+                    PutHlsCachedSegment(initCacheKey, initBytes);
+                    return initBytes;
+                }
+                throw new InvalidOperationException("av1 init cache unavailable");
+            }
+            Interlocked.Increment(ref _HlsStatSegmentRequests);
+            Interlocked.Increment(ref _HlsStatAv1Requests);
+            requestToken.ThrowIfCancellationRequested();
+            string cacheKey = MakeAv1AssetCacheKey(dataId, probe, spec, assetIndex);
+            string extension = ".m4s";
+            int kind = 2;
+            byte[] cached;
+            if (TryGetHlsCachedSegment(cacheKey, out cached)) {
+                Interlocked.Increment(ref _HlsStatMemHits);
+                Interlocked.Increment(ref _HlsStatAv1MemHits);
+                return cached;
+            }
+            if (TryGetHlsDiskEntry(cacheKey, extension, kind, out cached)) {
+                Interlocked.Increment(ref _HlsStatDiskHits);
+                Interlocked.Increment(ref _HlsStatAv1DiskHits);
+                PutHlsCachedSegment(cacheKey, cached);
+                return cached;
+            }
+            Interlocked.Increment(ref _HlsStatMisses);
+            Interlocked.Increment(ref _HlsStatAv1Misses);
+
+            HlsInflightSegment inflight;
+            lock (_HlsInflightLock) {
+                if (!_HlsSegmentInflight.TryGetValue(cacheKey, out inflight) || inflight.Finished) {
+                    if (TryGetHlsCachedSegment(cacheKey, out cached)) {
+                        Interlocked.Increment(ref _HlsStatMemHits);
+                        Interlocked.Increment(ref _HlsStatAv1MemHits);
+                        return cached;
+                    }
+                    CancellationToken serverToken = _Cts != null ? _Cts.Token : CancellationToken.None;
+                    var created = new HlsInflightSegment {
+                        Key = cacheKey,
+                        Cts = CancellationTokenSource.CreateLinkedTokenSource(serverToken),
+                        Waiters = 1
+                    };
+                    created.Task = Task.Run(async () => {
+                        try {
+                            return await TranscodeAndCacheAv1AssetAsync(cacheKey, dataId, sourcePath,
+                                probe, spec, assetIndex, created.Cts.Token).ConfigureAwait(false);
+                        } finally {
+                            CompleteHlsInflight(created);
+                        }
+                    });
+                    _HlsSegmentInflight[cacheKey] = created;
+                    inflight = created;
+                    Interlocked.Increment(ref _HlsStatTranscodesStarted);
+                    Interlocked.Increment(ref _HlsStatAv1TranscodesStarted);
+                } else {
+                    inflight.Waiters++;
+                }
+            }
+            var canceled = new TaskCompletionSource<bool>();
+            using (requestToken.Register(() => canceled.TrySetResult(true))) {
+                Task finished = await Task.WhenAny(inflight.Task, canceled.Task).ConfigureAwait(false);
+                if (!object.ReferenceEquals(finished, inflight.Task)) {
+                    Interlocked.Increment(ref _HlsStatWaiterCanceled);
+                    Interlocked.Increment(ref _HlsStatAv1WaiterCanceled);
+                    LeaveHlsInflight(inflight);
+                    throw new OperationCanceledException(requestToken);
+                }
+            }
+            try {
+                return await inflight.Task.ConfigureAwait(false);
+            } finally {
+                LeaveHlsInflight(inflight);
+            }
+        }
+
+        private bool TryGetHlsCachedSegment(string key, out byte[] bytes)
+        {
+            bytes = null;
+            lock (_HlsSegmentCacheLock) {
+                HlsCachedSegment entry;
+                if (!_HlsSegmentCache.TryGetValue(key, out entry))
+                    return false;
+                if (DateTime.UtcNow - entry.CachedUtc > HlsCacheTtl) {
+                    RemoveHlsCachedSegmentLocked(key, entry);
+                    return false;
+                }
+                _HlsSegmentLru.Remove(entry.Node);
+                _HlsSegmentLru.AddFirst(entry.Node);
+                bytes = entry.Bytes;
+                return true;
+            }
+        }
+
+        private void PutHlsCachedSegment(string key, byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0 || bytes.Length > HlsMaxCachedBytes)
+                return;
+            lock (_HlsSegmentCacheLock) {
+                HlsCachedSegment old;
+                if (_HlsSegmentCache.TryGetValue(key, out old))
+                    RemoveHlsCachedSegmentLocked(key, old);
+
+                LinkedListNode<string> node = _HlsSegmentLru.AddFirst(key);
+                _HlsSegmentCache[key] = new HlsCachedSegment {
+                    Bytes = bytes,
+                    Node = node,
+                    CachedUtc = DateTime.UtcNow
+                };
+                _HlsCacheBytes += bytes.Length;
+
+                while ((_HlsCacheBytes > HlsMaxCachedBytes || _HlsSegmentCache.Count > HlsMaxCachedSegments)
+                    && _HlsSegmentLru.Last != null) {
+                    string oldestKey = _HlsSegmentLru.Last.Value;
+                    HlsCachedSegment oldest;
+                    if (_HlsSegmentCache.TryGetValue(oldestKey, out oldest)) {
+                        RemoveHlsCachedSegmentLocked(oldestKey, oldest);
+                    } else {
+                        _HlsSegmentLru.RemoveLast();
+                    }
+                }
+            }
+        }
+
+        private void RemoveHlsCachedSegmentLocked(string key, HlsCachedSegment entry)
+        {
+            _HlsSegmentCache.Remove(key);
+            if (entry.Node != null && entry.Node.List != null)
+                _HlsSegmentLru.Remove(entry.Node);
+            _HlsCacheBytes -= entry.Bytes.Length;
+            if (_HlsCacheBytes < 0)
+                _HlsCacheBytes = 0;
+        }
+
+        private async Task<byte[]> TranscodeAndCacheHlsSegmentAsync(string cacheKey, long dataId,
+            string sourcePath, HlsProbeResult probe, HlsRenditionSpec spec, int index, CancellationToken token)
+        {
+            try {
+                byte[] bytes = await TranscodeHlsSegmentAsync(dataId, sourcePath, probe, spec, index, token)
+                    .ConfigureAwait(false);
+                PutHlsCachedSegment(cacheKey, bytes);
+                PutHlsDiskSegment(cacheKey, bytes);
+                return bytes;
+            } catch (OperationCanceledException) {
+                Interlocked.Increment(ref _HlsStatCanceled);
+                throw;
+            } catch {
+                Interlocked.Increment(ref _HlsStatFailed);
+                throw;
+            }
+        }
+
+        private void CompleteHlsInflight(HlsInflightSegment entry)
+        {
+            lock (_HlsInflightLock) {
+                entry.Finished = true;
+                HlsInflightSegment current;
+                if (_HlsSegmentInflight.TryGetValue(entry.Key, out current)
+                    && object.ReferenceEquals(current, entry)) {
+                    _HlsSegmentInflight.TryRemove(entry.Key, out current);
+                }
+                try { entry.Cts.Dispose(); } catch { }
+            }
+        }
+
+        /// <summary>等待者退出：仅当最后一个等待者离开且任务未完成时，撤销共享排队/编码。</summary>
+        private void LeaveHlsInflight(HlsInflightSegment entry)
+        {
+            lock (_HlsInflightLock) {
+                if (entry.Waiters > 0)
+                    entry.Waiters--;
+                if (entry.Waiters == 0 && !entry.Finished) {
+                    HlsInflightSegment current;
+                    if (_HlsSegmentInflight.TryGetValue(entry.Key, out current)
+                        && object.ReferenceEquals(current, entry)) {
+                        _HlsSegmentInflight.TryRemove(entry.Key, out current);
+                    }
+                    try { entry.Cts.Cancel(); } catch (ObjectDisposedException) { }
+                }
+            }
+        }
+
+        private async Task<byte[]> GetOrTranscodeHlsSegmentAsync(long dataId, string sourcePath,
+            HlsProbeResult probe, HlsRenditionSpec spec, int index, CancellationToken requestToken)
+        {
+            Interlocked.Increment(ref _HlsStatSegmentRequests);
+            requestToken.ThrowIfCancellationRequested();
+            string cacheKey = dataId.ToString(CultureInfo.InvariantCulture) + "|"
+                + probe.Identity + "|" + spec.Key + "|" + index.ToString(CultureInfo.InvariantCulture);
+            byte[] cached;
+            if (TryGetHlsCachedSegment(cacheKey, out cached)) {
+                Interlocked.Increment(ref _HlsStatMemHits);
+                return cached;
+            }
+            if (TryGetHlsDiskSegment(cacheKey, out cached)) {
+                Interlocked.Increment(ref _HlsStatDiskHits);
+                // 磁盘命中提升到内存 LRU 并立即返回；不重复写盘。
+                PutHlsCachedSegment(cacheKey, cached);
+                return cached;
+            }
+            Interlocked.Increment(ref _HlsStatMisses);
+
+            // 同一段并发只跑一个 ffmpeg；每个请求只持有自己的等待取消，不取消别人的共享任务。
+            HlsInflightSegment inflight;
+            lock (_HlsInflightLock) {
+                if (!_HlsSegmentInflight.TryGetValue(cacheKey, out inflight) || inflight.Finished) {
+                    if (TryGetHlsCachedSegment(cacheKey, out cached)) {
+                        Interlocked.Increment(ref _HlsStatMemHits);
+                        return cached;
+                    }
+                    CancellationToken serverToken = _Cts != null ? _Cts.Token : CancellationToken.None;
+                    var created = new HlsInflightSegment {
+                        Key = cacheKey,
+                        Cts = CancellationTokenSource.CreateLinkedTokenSource(serverToken),
+                        Waiters = 1
+                    };
+                    created.Task = Task.Run(async () => {
+                        try {
+                            return await TranscodeAndCacheHlsSegmentAsync(cacheKey, dataId, sourcePath,
+                                probe, spec, index, created.Cts.Token).ConfigureAwait(false);
+                        } finally {
+                            CompleteHlsInflight(created);
+                        }
+                    });
+                    _HlsSegmentInflight[cacheKey] = created;
+                    inflight = created;
+                    Interlocked.Increment(ref _HlsStatTranscodesStarted);
+                } else {
+                    inflight.Waiters++;
+                }
+            }
+
+            var canceled = new TaskCompletionSource<bool>();
+            using (requestToken.Register(() => canceled.TrySetResult(true))) {
+                Task finished = await Task.WhenAny(inflight.Task, canceled.Task).ConfigureAwait(false);
+                if (!object.ReferenceEquals(finished, inflight.Task)) {
+                    Interlocked.Increment(ref _HlsStatWaiterCanceled);
+                    LeaveHlsInflight(inflight);
+                    throw new OperationCanceledException(requestToken);
+                }
+            }
+            try {
+                return await inflight.Task.ConfigureAwait(false);
+            } finally {
+                LeaveHlsInflight(inflight);
+            }
+        }
+
+        private static int GetHlsSegmentCount(double duration)
+        {
+            int count = (int)Math.Ceiling((duration - 0.000001) / HlsSegmentSeconds);
+            if (count < 1)
+                count = 1;
+            if (count > HlsMaxSegments)
+                count = HlsMaxSegments;
+            return count;
+        }
+
+        private static bool TryParseHlsDataId(string raw, out long dataId)
+        {
+            dataId = 0;
+            if (string.IsNullOrEmpty(raw) || raw.Length > 18)
+                return false;
+            foreach (char c in raw) {
+                if (c < '0' || c > '9')
+                    return false;
+            }
+            return long.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out dataId) && dataId > 0;
+        }
+
+        private static bool TryParseHlsSegmentFile(string leaf, out int index)
+        {
+            index = -1;
+            const string prefix = "seg-";
+            const string suffix = ".ts";
+            if (leaf == null || !leaf.StartsWith(prefix, StringComparison.Ordinal)
+                || !leaf.EndsWith(suffix, StringComparison.Ordinal))
+                return false;
+            int length = leaf.Length - prefix.Length - suffix.Length;
+            if (length <= 0 || length > 9)
+                return false;
+            string digits = leaf.Substring(prefix.Length, length);
+            foreach (char c in digits) {
+                if (c < '0' || c > '9')
+                    return false;
+            }
+            return int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out index) && index >= 0;
+        }
+
+        private static bool TryParseHlsAv1SegmentFile(string leaf, out int index)
+        {
+            index = -1;
+            const string prefix = "seg-";
+            const string suffix = ".m4s";
+            if (leaf == null || !leaf.StartsWith(prefix, StringComparison.Ordinal)
+                || !leaf.EndsWith(suffix, StringComparison.Ordinal))
+                return false;
+            int length = leaf.Length - prefix.Length - suffix.Length;
+            if (length <= 0 || length > 9)
+                return false;
+            string digits = leaf.Substring(prefix.Length, length);
+            foreach (char c in digits) {
+                if (c < '0' || c > '9')
+                    return false;
+            }
+            return int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out index) && index >= 0;
+        }
+
+        private static string BuildHlsPlaylist(HttpRequest request, HlsProbeResult probe, HlsRenditionSpec spec)
+        {
+            int count = GetHlsSegmentCount(probe.DurationSeconds);
+            string query = string.Empty;
+            string token = GetQuery(request, "token");
+            if (!string.IsNullOrEmpty(token))
+                query = "?token=" + Uri.EscapeDataString(token);
+
+            bool av1 = spec != null && spec.IsAv1;
+            var sb = new StringBuilder(128 + count * 52);
+            sb.Append("#EXTM3U\n");
+            sb.Append(av1 ? "#EXT-X-VERSION:7\n" : "#EXT-X-VERSION:3\n");
+            sb.Append("#EXT-X-TARGETDURATION:4\n");
+            sb.Append("#EXT-X-MEDIA-SEQUENCE:0\n");
+            sb.Append("#EXT-X-PLAYLIST-TYPE:VOD\n");
+            if (av1)
+                sb.Append("#EXT-X-MAP:URI=\"init.mp4").Append(query).Append("\"\n");
+            for (int i = 0; i < count; i++) {
+                double start = i * HlsSegmentSeconds;
+                double duration = Math.Min(HlsSegmentSeconds, probe.DurationSeconds - start);
+                if (duration <= 0)
+                    break;
+                sb.Append("#EXTINF:")
+                    .Append(duration.ToString("0.000", CultureInfo.InvariantCulture))
+                    .Append(",\n");
+                sb.Append("seg-").Append(i.ToString(CultureInfo.InvariantCulture))
+                    .Append(av1 ? ".m4s" : ".ts")
+                    .Append(query).Append('\n');
+            }
+            sb.Append("#EXT-X-ENDLIST\n");
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// GET/HEAD /hls/{dataId}/{key}/playlist.m3u8 与 /hls/{dataId}/{key}/seg-{index}.ts
+        /// <para>只读库内视频，不接收路径或编码参数；档位必须命中 BuildHlsRenditions 的候选。</para>
+        /// </summary>
+        /// <summary>仅汇总计数/时长/容量，不含 token、源路径或缓存路径；需正常鉴权。</summary>
+        private object BuildHlsStatsSnapshot()
+        {
+            string encoder;
+            long cooldownRemaining = 0;
+            lock (HlsEncoderLock) {
+                if (_HlsEncoderChoice == 1)
+                    encoder = "h264_nvenc";
+                else if (_HlsEncoderChoice == 2) {
+                    encoder = "libx264";
+                    cooldownRemaining = Math.Max(0,
+                        (long)Math.Ceiling((_HlsNvencCooldownUntilUtc - DateTime.UtcNow).TotalSeconds));
+                } else {
+                    encoder = "unknown";
+                }
+            }
+            bool av1Available, av1Known;
+            long av1CooldownRemaining;
+            GetAv1Status(out av1Available, out av1Known, out av1CooldownRemaining);
+            long memBytes;
+            int memSegments;
+            lock (_HlsSegmentCacheLock) {
+                memBytes = _HlsCacheBytes;
+                memSegments = _HlsSegmentCache.Count;
+            }
+            long diskBytes = 0;
+            int diskFiles = 0;
+            try {
+                lock (_HlsDiskLock) {
+                    EnsureHlsDiskCacheInitializedLocked();
+                    var statsSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string pattern in new[] { "*.ts", "*.m4s", "*.mp4" }) {
+                        foreach (string file in Directory.GetFiles(HlsDiskCacheDir, pattern)) {
+                            if (!statsSeen.Add(file)) continue;
+                            try {
+                                var info = new FileInfo(file);
+                                if (info.Exists && info.Length > 0) {
+                                    diskBytes += info.Length;
+                                    diskFiles++;
+                                }
+                            } catch { }
+                        }
+                    }
+                }
+            } catch { }
+            return new {
+                ok = true,
+                generatedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+                timeouts = new {
+                    queueMs = HlsQueueTimeoutMs,
+                    encodeMs = HlsSegmentTimeoutMs,
+                    encodeTotalMs = HlsSegmentTimeoutMs,
+                    maxWallMs = HlsQueueTimeoutMs + HlsSegmentTimeoutMs
+                },
+                encoder = new {
+                    current = encoder,
+                    nvencOk = Interlocked.Read(ref _HlsStatEncNvenc),
+                    x264Ok = Interlocked.Read(ref _HlsStatEncX264),
+                    fallbacks = Interlocked.Read(ref _HlsStatFallbacks),
+                    cooldownSeconds = HlsNvencCooldownSeconds,
+                    cooldownRemainingSeconds = cooldownRemaining,
+                    av1Available = av1Available,
+                    av1CapabilityKnown = av1Known,
+                    av1NvencOk = Interlocked.Read(ref _HlsStatAv1NvencOk),
+                    av1Failures = Interlocked.Read(ref _HlsStatAv1Failures),
+                    av1CooldownSeconds = HlsAv1CooldownSeconds,
+                    av1CooldownRemainingSeconds = av1CooldownRemaining
+                },
+                requests = new {
+                    segments = Interlocked.Read(ref _HlsStatSegmentRequests),
+                    initRequests = Interlocked.Read(ref _HlsStatInitRequests),
+                    memoryHits = Interlocked.Read(ref _HlsStatMemHits),
+                    diskHits = Interlocked.Read(ref _HlsStatDiskHits),
+                    misses = Interlocked.Read(ref _HlsStatMisses),
+                    transcodesStarted = Interlocked.Read(ref _HlsStatTranscodesStarted),
+                    waiterCanceled = Interlocked.Read(ref _HlsStatWaiterCanceled),
+                    canceled = Interlocked.Read(ref _HlsStatCanceled),
+                    failed = Interlocked.Read(ref _HlsStatFailed),
+                    queueTimeouts = Interlocked.Read(ref _HlsStatQueueTimeouts),
+                    totalTimeouts = Interlocked.Read(ref _HlsStatTotalTimeouts),
+                    av1Requests = Interlocked.Read(ref _HlsStatAv1Requests),
+                    av1InitRequests = Interlocked.Read(ref _HlsStatAv1InitRequests),
+                    av1MemoryHits = Interlocked.Read(ref _HlsStatAv1MemHits),
+                    av1DiskHits = Interlocked.Read(ref _HlsStatAv1DiskHits),
+                    av1Misses = Interlocked.Read(ref _HlsStatAv1Misses),
+                    av1TranscodesStarted = Interlocked.Read(ref _HlsStatAv1TranscodesStarted),
+                    av1WaiterCanceled = Interlocked.Read(ref _HlsStatAv1WaiterCanceled),
+                    av1Canceled = Interlocked.Read(ref _HlsStatAv1Canceled),
+                    av1Failed = Interlocked.Read(ref _HlsStatAv1Failed),
+                    av1TotalTimeouts = Interlocked.Read(ref _HlsStatAv1TotalTimeouts)
+                },
+                timing = new {
+                    queueWaitMsTotal = Interlocked.Read(ref _HlsStatQueueWaitMsTotal),
+                    queueWaitMsMax = Interlocked.Read(ref _HlsStatQueueWaitMsMax),
+                    queueWaitCount = Interlocked.Read(ref _HlsStatQueueWaitCount),
+                    encodeMsTotal = Interlocked.Read(ref _HlsStatEncodeMsTotal),
+                    encodeMsMax = Interlocked.Read(ref _HlsStatEncodeMsMax),
+                    encodeCount = Interlocked.Read(ref _HlsStatEncodeCount),
+                    outputBytes = Interlocked.Read(ref _HlsStatOutputBytes)
+                },
+                cache = new {
+                    memoryBytes = memBytes,
+                    memorySegments = memSegments,
+                    memoryMaxBytes = HlsMaxCachedBytes,
+                    memoryMaxSegments = HlsMaxCachedSegments,
+                    memoryTtlSeconds = (int)HlsCacheTtl.TotalSeconds,
+                    diskBytes = diskBytes,
+                    diskFiles = diskFiles,
+                    diskMaxBytes = _HlsDiskCacheLimitBytes,
+                    diskWrites = Interlocked.Read(ref _HlsStatDiskWrites),
+                    diskEvictions = Interlocked.Read(ref _HlsStatDiskEvictions),
+                    diskErrors = Interlocked.Read(ref _HlsStatDiskErrors)
+                },
+                active = new {
+                    encodes = Volatile.Read(ref _HlsStatActiveEncodes),
+                    queueWaiters = Volatile.Read(ref _HlsStatQueueWaiters),
+                    inflight = _HlsSegmentInflight.Count
+                },
+                faststart = FaststartStatsSnapshot()
+            };
+        }
+
+        private void HandleHls(HttpRequest request, HttpResponse response, string path)
+        {
+            try {
+                HandleHlsCore(request, response, path);
+            } catch (OperationCanceledException) {
+                try { WriteError(response, 500, "transcode cancelled"); } catch { }
+            } catch (IOException) {
+                // 段响应写出途中客户端 seek/关页会断连；交回 HandleClient 按正常断开处理，
+                // 不在已写出的响应后再补错误 JSON。
+                throw;
+            } catch (ObjectDisposedException) {
+                throw;
+            } catch (HlsSegmentTimeoutException) {
+                App.Logger?.Warn("LAN /hls 单段总时限 " + HlsSegmentTimeoutMs.ToString(CultureInfo.InvariantCulture)
+                    + "s 到期（含回退编码）");
+                try { WriteError(response, 502, "transcode timeout"); } catch { }
+            } catch (TimeoutException) {
+                App.Logger?.Warn("LAN /hls 转码排队超时（全局并发上限 2）");
+                try { WriteError(response, 502, "transcode busy"); } catch { }
+            } catch (Exception ex) {
+                App.Logger?.Warn("LAN /hls 失败 [" + ex.GetType().Name + "]: " + ex.Message);
+                try { WriteError(response, 502, "transcode failed"); } catch { }
+            }
+        }
+
+        private void HandleHlsCore(HttpRequest request, HttpResponse response, string path)
+        {
+            string[] parts = path.Split('/');
+            if (parts.Length != 5 || !string.Equals(parts[1], "hls", StringComparison.Ordinal)) {
+                WriteError(response, 404, "not found");
+                return;
+            }
+
+            long dataId;
+            if (!TryParseHlsDataId(parts[2], out dataId)) {
+                WriteError(response, 400, "invalid dataId");
+                return;
+            }
+
+            string key = parts[3];
+            string leaf = parts[4];
+            bool isPlaylist = string.Equals(leaf, "playlist.m3u8", StringComparison.Ordinal);
+            int segmentIndex;
+            bool isSegment = TryParseHlsSegmentFile(leaf, out segmentIndex);
+            bool isAv1Init = string.Equals(leaf, "init.mp4", StringComparison.Ordinal);
+            int av1Index;
+            bool isAv1Segment = TryParseHlsAv1SegmentFile(leaf, out av1Index);
+            if (!isPlaylist && !isSegment && !isAv1Init && !isAv1Segment) {
+                WriteError(response, 404, "not found");
+                return;
+            }
+
+            Video video;
+            try {
+                video = MapperManager.videoMapper?.SelectVideoByID(dataId);
+            } catch (Exception ex) {
+                App.Logger?.Warn("LAN /hls 读取视频失败 DataID="
+                    + dataId.ToString(CultureInfo.InvariantCulture) + ": " + ex.Message);
+                WriteError(response, 500, "video lookup failed");
+                return;
+            }
+            if (video == null || string.IsNullOrEmpty(video.Path) || !File.Exists(video.Path)) {
+                WriteError(response, 404, "file not found");
+                return;
+            }
+
+            HlsProbeResult probe = GetHlsProbe(dataId, video.Path);
+            if (probe == null || !probe.Success) {
+                WriteError(response, 404, "playback unavailable");
+                return;
+            }
+
+            HlsRenditionSpec spec = null;
+            foreach (HlsRenditionSpec candidate in BuildHlsRenditions(probe)) {
+                if (string.Equals(candidate.Key, key, StringComparison.Ordinal)) {
+                    spec = candidate;
+                    break;
+                }
+            }
+            if (spec == null) {
+                WriteError(response, 404, "rendition not found");
+                return;
+            }
+
+            int segmentCount = GetHlsSegmentCount(probe.DurationSeconds);
+            CancellationToken token = request.Aborted.CanBeCanceled
+                ? request.Aborted
+                : (_Cts != null ? _Cts.Token : CancellationToken.None);
+            if (spec.IsAv1) {
+                if (isSegment) {
+                    WriteError(response, 404, "not found");
+                    return;
+                }
+                if (isPlaylist) {
+                    string playlist = BuildHlsPlaylist(request, probe, spec);
+                    byte[] body = Encoding.UTF8.GetBytes(playlist);
+                    response.WriteBinary(200, "application/vnd.apple.mpegurl; charset=utf-8",
+                        body, "private, no-store");
+                    return;
+                }
+                if (!isAv1Init && (av1Index < 0 || av1Index >= segmentCount)) {
+                    WriteError(response, 404, "segment not found");
+                    return;
+                }
+                if (!IsAv1HlsAvailable()) {
+                    WriteError(response, 502, "av1 unavailable");
+                    return;
+                }
+                int assetIndex = isAv1Init ? -1 : av1Index;
+                byte[] asset = GetOrTranscodeHlsAv1AssetAsync(dataId, video.Path, probe, spec, assetIndex, token)
+                    .GetAwaiter().GetResult();
+                response.WriteBinary(200, isAv1Init ? "video/mp4" : "video/iso.segment",
+                    asset, "private, no-store");
+                return;
+            }
+            if (isAv1Init || isAv1Segment) {
+                WriteError(response, 404, "not found");
+                return;
+            }
+            if (isPlaylist) {
+                string playlist = BuildHlsPlaylist(request, probe, spec);
+                byte[] body = Encoding.UTF8.GetBytes(playlist);
+                response.WriteBinary(200, "application/vnd.apple.mpegurl; charset=utf-8",
+                    body, "private, no-store");
+                return;
+            }
+            if (segmentIndex < 0 || segmentIndex >= segmentCount) {
+                WriteError(response, 404, "segment not found");
+                return;
+            }
+            byte[] segment = GetOrTranscodeHlsSegmentAsync(dataId, video.Path, probe, spec, segmentIndex, token)
+                .GetAwaiter().GetResult();
+            response.WriteBinary(200, "video/mp2t", segment, "private, no-store");
+        }
+
+        #endregion
+
+        #region "无损 faststart 磁盘缓存"
+
+        // 只针对 moov 在 mdat 之后的 MP4/MOV 系列；-c copy 仅移动容器索引，不改音视频 payload。
+        private const long FaststartDefaultQuotaBytes = 16L * 1024 * 1024 * 1024;
+        private const long FaststartDefaultMaxSourceBytes = 12L * 1024 * 1024 * 1024;
+        private static readonly string FaststartCacheDir =
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PlaybackCache", "faststart");
+        private static readonly UTF8Encoding FaststartUtf8NoBom = new UTF8Encoding(false);
+        private readonly object _FaststartLock = new object();
+        private readonly Dictionary<string, int> _FaststartLeases =
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, DateTime> _FaststartLastUsedUtc =
+            new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<long, FaststartCandidate> _FaststartCandidates =
+            new Dictionary<long, FaststartCandidate>();
+        private readonly long _FaststartQuotaBytes = ReadFaststartLongEnv(
+            "Jvedio_FASTSTART_CACHE_BYTES", FaststartDefaultQuotaBytes, 1L * 1024 * 1024, 1024L * 1024 * 1024 * 1024);
+        private readonly long _FaststartMaxSourceBytes = ReadFaststartLongEnv(
+            "Jvedio_FASTSTART_MAX_SOURCE_BYTES", FaststartDefaultMaxSourceBytes, 1L * 1024 * 1024, FaststartDefaultMaxSourceBytes);
+        private readonly int _FaststartIdleSeconds = ReadFaststartIntEnv("Jvedio_FASTSTART_IDLE_SECONDS", 30, 0, 3600);
+        private readonly int _FaststartMinResidencySeconds = ReadFaststartIntEnv(
+            "Jvedio_FASTSTART_MIN_RESIDENCY_SECONDS", 120, 0, 86400);
+        private bool _FaststartCacheInitialized;
+        private Thread _FaststartWorker;
+        private CancellationTokenSource _FaststartWorkerCts;
+        private AutoResetEvent _FaststartSignal;
+        private Process _FaststartCurrentProcess;
+        private int _FaststartRawActive;
+        private long _FaststartLastActivityTicks = DateTime.UtcNow.Ticks;
+        private long _FsStatCandidates, _FsStatCompleted, _FsStatFailed, _FsStatCanceled, _FsStatEvictions, _FsStatDiskEvictions;
+
+        private sealed class FaststartCandidate
+        {
+            public long DataId;
+            public string FullPath;
+            public long Size;
+            public long MtimeTicks;
+            public string TrackSignature;
+            public DateTime RegisteredUtc;
+        }
+
+        private sealed class FaststartManifest
+        {
+            public long DataId { get; set; }
+            public string SourcePath { get; set; }
+            public long SourceSize { get; set; }
+            public long SourceMtimeUtcTicks { get; set; }
+            public long CacheBytes { get; set; }
+            public string CacheFileName { get; set; }
+            public string StreamsDigest { get; set; }
+            public bool TrackLayoutEligible { get; set; }
+            public string TrackSignature { get; set; }
+            public DateTime GeneratedUtc { get; set; }
+        }
+
+        private static long ReadFaststartLongEnv(string name, long fallback, long min, long max)
+        {
+            try {
+                string raw = Environment.GetEnvironmentVariable(name);
+                long value;
+                if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+                    return Math.Max(min, Math.Min(max, value));
+            } catch { }
+            return fallback;
+        }
+
+        private static int ReadFaststartIntEnv(string name, int fallback, int min, int max)
+        {
+            try {
+                string raw = Environment.GetEnvironmentVariable(name);
+                int value;
+                if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+                    return Math.Max(min, Math.Min(max, value));
+            } catch { }
+            return fallback;
+        }
+
+        /// <summary>读取 MP4 顶层 box 偏移（只读头部，不读取 mdat 内容）；用于判断 moov 是否在尾部/修复后是否在前。</summary>
+        private static bool TryGetMp4TopLevelOffsets(string path, out long moovOffset, out long mdatOffset)
+        {
+            moovOffset = -1;
+            mdatOffset = -1;
+            try {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                    long length = fs.Length;
+                    long pos = 0;
+                    byte[] header = new byte[16];
+                    int guard = 0;
+                    while (pos + 8 <= length && guard++ < 100000) {
+                        fs.Seek(pos, SeekOrigin.Begin);
+                        int got = 0;
+                        while (got < 8) {
+                            int n = fs.Read(header, got, 8 - got);
+                            if (n <= 0)
+                                return false;
+                            got += n;
+                        }
+                        ulong size = 0;
+                        for (int i = 0; i < 4; i++)
+                            size = (size << 8) | header[i];
+                        string type = Encoding.ASCII.GetString(header, 4, 4);
+                        int headerSize = 8;
+                        if (size == 1) {
+                            got = 0;
+                            while (got < 8) {
+                                int n = fs.Read(header, 8 + got, 8 - got);
+                                if (n <= 0)
+                                    return false;
+                                got += n;
+                            }
+                            ulong large = 0;
+                            for (int i = 0; i < 8; i++)
+                                large = (large << 8) | header[8 + i];
+                            size = large;
+                            headerSize = 16;
+                        } else if (size == 0) {
+                            size = (ulong)(length - pos);
+                        }
+                        if (size < (ulong)headerSize || size > (ulong)(length - pos))
+                            break;
+                        if (type == "moov" && moovOffset < 0)
+                            moovOffset = pos;
+                        if (type == "mdat" && mdatOffset < 0)
+                            mdatOffset = pos;
+                        if (moovOffset >= 0 && mdatOffset >= 0)
+                            break;
+                        pos += (long)size;
+                    }
+                }
+            } catch {
+                return false;
+            }
+            return moovOffset >= 0 && mdatOffset >= 0;
+        }
+
+        private static bool IsFaststartContainerName(string path)
+        {
+            string ext = Path.GetExtension(path ?? string.Empty).ToLowerInvariant();
+            return ext == ".mp4" || ext == ".m4v" || ext == ".mov";
+        }
+
+        private static string FaststartBaseName(long dataId, string fullPath, long size, long mtimeTicks)
+        {
+            string identity = dataId.ToString(CultureInfo.InvariantCulture) + "|"
+                + fullPath.ToLowerInvariant() + "|" + size.ToString(CultureInfo.InvariantCulture)
+                + "|" + mtimeTicks.ToString(CultureInfo.InvariantCulture);
+            return "fs-" + dataId.ToString(CultureInfo.InvariantCulture) + "-"
+                + HlsSha256Hex(identity).Substring(0, 24);
+        }
+
+        private void EnsureFaststartCacheReadyLocked()
+        {
+            if (_FaststartCacheInitialized)
+                return;
+            _FaststartCacheInitialized = true;
+            try {
+                Directory.CreateDirectory(FaststartCacheDir);
+                foreach (string pattern in new[] { "*.tmp", "*.part" })
+                    foreach (string temp in Directory.GetFiles(FaststartCacheDir, pattern)) {
+                        try { File.Delete(temp); } catch { }
+                    }
+            } catch { }
+        }
+
+        private bool TryGetFaststartSourceIdentity(long dataId, string sourcePath,
+            out string fullPath, out long size, out long mtimeTicks)
+        {
+            fullPath = null;
+            size = 0;
+            mtimeTicks = 0;
+            try {
+                if (dataId <= 0 || string.IsNullOrWhiteSpace(sourcePath) || !IsFaststartContainerName(sourcePath))
+                    return false;
+                fullPath = Path.GetFullPath(sourcePath);
+                var info = new FileInfo(fullPath);
+                if (!info.Exists)
+                    return false;
+                size = info.Length;
+                mtimeTicks = info.LastWriteTimeUtc.Ticks;
+                return size > 0;
+            } catch {
+                return false;
+            }
+        }
+
+        private bool IsFaststartReady(long dataId, string sourcePath, out string cachePath)
+        {
+            cachePath = null;
+            string full;
+            long size, ticks;
+            if (!TryGetFaststartSourceIdentity(dataId, sourcePath, out full, out size, out ticks))
+                return false;
+            if (size > _FaststartMaxSourceBytes)
+                return false;
+            string baseName = FaststartBaseName(dataId, full, size, ticks);
+            string manifestPath = Path.Combine(FaststartCacheDir, baseName + ".json");
+            cachePath = Path.Combine(FaststartCacheDir, baseName + ".mp4");
+            try {
+                if (!File.Exists(manifestPath) || !File.Exists(cachePath))
+                    return false;
+                var manifest = JsonConvert.DeserializeObject<FaststartManifest>(File.ReadAllText(manifestPath));
+                if (manifest == null || manifest.DataId != dataId)
+                    return false;
+                if (!string.Equals(manifest.SourcePath, full, StringComparison.OrdinalIgnoreCase)
+                    || manifest.SourceSize != size || manifest.SourceMtimeUtcTicks != ticks)
+                    return false;
+                if (string.IsNullOrEmpty(manifest.StreamsDigest) || string.IsNullOrEmpty(manifest.CacheFileName)
+                    || !string.Equals(manifest.CacheFileName, baseName + ".mp4", StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (!manifest.TrackLayoutEligible
+                    || (manifest.TrackSignature != "video" && manifest.TrackSignature != "video,audio"))
+                    return false;
+                var info = new FileInfo(cachePath);
+                if (!info.Exists || info.Length <= 0 || info.Length != manifest.CacheBytes)
+                    return false;
+                return true;
+            } catch {
+                return false;
+            }
+        }
+
+        /// <summary>详情页用：ready 且 manifest 与当前源完全匹配才返回独立 faststream 路由。</summary>
+        private bool TryGetFaststartRoute(long dataId, string sourcePath, out string route)
+        {
+            route = null;
+            string cachePath;
+            lock (_FaststartLock) {
+                EnsureFaststartCacheReadyLocked();
+                if (!IsFaststartReady(dataId, sourcePath, out cachePath))
+                    return false;
+                _FaststartLastUsedUtc[cachePath] = DateTime.UtcNow;
+            }
+            route = "/faststream/" + dataId.ToString(CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        /// <summary>闲置候选登记：只做后缀/大小/顶层 box 偏移检查，不读 mdat、不启动转码。</summary>
+        private void RegisterFaststartCandidate(long dataId, string sourcePath)
+        {
+            try {
+                string full;
+                long size, ticks;
+                if (!TryGetFaststartSourceIdentity(dataId, sourcePath, out full, out size, out ticks))
+                    return;
+                if (size > _FaststartMaxSourceBytes)
+                    return;
+                string alreadyReady;
+                if (IsFaststartReady(dataId, sourcePath, out alreadyReady))
+                    return;
+                // 全轨资格探测：多音轨/字幕/数据/附件/章节或非 video[,audio] 顺序一律不登记缓存。
+                HlsProbeResult layoutProbe = GetHlsProbe(dataId, full);
+                if (!IsFaststartTrackLayoutEligible(layoutProbe))
+                    return;
+                string trackSignature = layoutProbe.TrackSignature;
+                lock (_FaststartLock) {
+                    EnsureFaststartCacheReadyLocked();
+                    string readyPath;
+                    if (IsFaststartReady(dataId, sourcePath, out readyPath))
+                        return;
+                    long moovOffset, mdatOffset;
+                    if (!TryGetMp4TopLevelOffsets(full, out moovOffset, out mdatOffset)
+                        || moovOffset <= mdatOffset)
+                        return; // 已经 faststart、非 MP4/MOV 或不完整文件都不参与
+                    FaststartCandidate current;
+                    if (_FaststartCandidates.TryGetValue(dataId, out current)
+                        && current.Size == size && current.MtimeTicks == ticks
+                        && string.Equals(current.FullPath, full, StringComparison.OrdinalIgnoreCase))
+                        return;
+                    _FaststartCandidates[dataId] = new FaststartCandidate {
+                        DataId = dataId,
+                        FullPath = full,
+                        Size = size,
+                        MtimeTicks = ticks,
+                        TrackSignature = trackSignature,
+                        RegisteredUtc = DateTime.UtcNow
+                    };
+                    Interlocked.Increment(ref _FsStatCandidates);
+                    EnsureFaststartWorkerStartedLocked();
+                    if (_FaststartSignal != null) {
+                        try { _FaststartSignal.Set(); } catch { }
+                    }
+                }
+            } catch {
+                // 仅登记候选失败不影响原画播放
+            }
+        }
+
+        private void EnsureFaststartWorkerStartedLocked()
+        {
+            if (_FaststartWorker != null && _FaststartWorker.IsAlive)
+                return;
+            if (_FaststartWorkerCts == null || _FaststartWorkerCts.IsCancellationRequested)
+                _FaststartWorkerCts = new CancellationTokenSource();
+            if (_FaststartSignal == null)
+                _FaststartSignal = new AutoResetEvent(false);
+            CancellationToken token = _FaststartWorkerCts.Token;
+            var thread = new Thread(() => FaststartWorkerLoop(token)) {
+                IsBackground = true,
+                Name = "Jvedio-PlaybackFaststart",
+                Priority = ThreadPriority.BelowNormal
+            };
+            _FaststartWorker = thread;
+            thread.Start();
+        }
+
+        /// <summary>服务停机：取消后台复制、kill ffmpeg、等待 worker 清理临时文件后退出。</summary>
+        private void StopFaststartWorker()
+        {
+            Thread thread;
+            CancellationTokenSource cts;
+            AutoResetEvent signal;
+            Process process;
+            lock (_FaststartLock) {
+                thread = _FaststartWorker;
+                cts = _FaststartWorkerCts;
+                signal = _FaststartSignal;
+                process = _FaststartCurrentProcess;
+                _FaststartWorker = null;
+                _FaststartWorkerCts = null;
+            }
+            try { if (cts != null) cts.Cancel(); } catch { }
+            try { if (signal != null) signal.Set(); } catch { }
+            try { if (process != null && !process.HasExited) process.Kill(); } catch { }
+            if (thread != null && thread.IsAlive && thread != Thread.CurrentThread) {
+                try { thread.Join(1500); } catch { }
+            }
+            try { if (cts != null) cts.Dispose(); } catch { }
+        }
+
+        private void EnterFaststartRawStream()
+        {
+            Interlocked.Increment(ref _FaststartRawActive);
+            Volatile.Write(ref _FaststartLastActivityTicks, DateTime.UtcNow.Ticks);
+        }
+
+        private void LeaveFaststartRawStream()
+        {
+            Volatile.Write(ref _FaststartLastActivityTicks, DateTime.UtcNow.Ticks);
+            Interlocked.Decrement(ref _FaststartRawActive);
+        }
+
+        private bool IsFaststartIdle(CancellationToken token, out int waitMs)
+        {
+            waitMs = 1000;
+            if (token.IsCancellationRequested)
+                return false;
+            if (Volatile.Read(ref _FaststartRawActive) > 0)
+                return false;
+            if (Volatile.Read(ref _HlsStatActiveEncodes) > 0
+                || Volatile.Read(ref _HlsStatQueueWaiters) > 0
+                || !_HlsSegmentInflight.IsEmpty)
+                return false;
+            long lastTicks = Volatile.Read(ref _FaststartLastActivityTicks);
+            double elapsed = (DateTime.UtcNow - new DateTime(lastTicks, DateTimeKind.Utc)).TotalSeconds;
+            if (elapsed < _FaststartIdleSeconds) {
+                waitMs = Math.Max(100, (int)((_FaststartIdleSeconds - elapsed) * 1000));
+                return false;
+            }
+            return true;
+        }
+
+        private bool IsCandidateStillSame(FaststartCandidate candidate)
+        {
+            try {
+                var info = new FileInfo(candidate.FullPath);
+                return info.Exists && info.Length == candidate.Size
+                    && info.LastWriteTimeUtc.Ticks == candidate.MtimeTicks;
+            } catch {
+                return false;
+            }
+        }
+
+        private void FaststartWorkerLoop(CancellationToken token)
+        {
+            try {
+                lock (_FaststartLock) { EnsureFaststartCacheReadyLocked(); }
+            } catch { }
+            while (!token.IsCancellationRequested) {
+                FaststartCandidate candidate = null;
+                lock (_FaststartLock) {
+                    foreach (var pair in _FaststartCandidates) {
+                        if (IsCandidateStillSame(pair.Value)) {
+                            candidate = pair.Value;
+                            break;
+                        }
+                    }
+                }
+                if (candidate == null) {
+                    WaitFaststartSignal(token, 1000);
+                    continue;
+                }
+                if (!IsCandidateStillSame(candidate)) {
+                    lock (_FaststartLock) {
+                        FaststartCandidate current;
+                        if (_FaststartCandidates.TryGetValue(candidate.DataId, out current)
+                            && object.ReferenceEquals(current, candidate))
+                            _FaststartCandidates.Remove(candidate.DataId);
+                    }
+                    continue;
+                }
+                int waitMs;
+                if (!IsFaststartIdle(token, out waitMs)) {
+                    WaitFaststartSignal(token, Math.Max(100, Math.Min(1000, waitMs)));
+                    continue;
+                }
+                bool retryLater = ProcessFaststartCandidate(candidate, token);
+                if (!retryLater) {
+                    lock (_FaststartLock) {
+                        FaststartCandidate current;
+                        if (_FaststartCandidates.TryGetValue(candidate.DataId, out current)
+                            && object.ReferenceEquals(current, candidate))
+                            _FaststartCandidates.Remove(candidate.DataId);
+                    }
+                } else {
+                    WaitFaststartSignal(token, 2000);
+                }
+            }
+        }
+
+        private void WaitFaststartSignal(CancellationToken token, int milliseconds)
+        {
+            if (token.IsCancellationRequested)
+                return;
+            try {
+                AutoResetEvent signal = _FaststartSignal;
+                if (signal != null) {
+                    WaitHandle.WaitAny(new WaitHandle[] { signal, token.WaitHandle }, milliseconds);
+                } else {
+                    Thread.Sleep(Math.Min(milliseconds, 100));
+                }
+            } catch { }
+        }
+
+        private bool RunFaststartCopy(string ffmpeg, string args, string tempPath, CancellationToken token, out string error)
+        {
+            error = null;
+            var psi = new ProcessStartInfo {
+                FileName = ffmpeg,
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = false
+            };
+            using (var process = new Process { StartInfo = psi }) {
+                try {
+                    if (!process.Start()) {
+                        error = "process start failed";
+                        return false;
+                    }
+                    try { process.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+                    lock (_FaststartLock) { _FaststartCurrentProcess = process; }
+                    Task<string> errTask = process.StandardError.ReadToEndAsync();
+                    bool canceled = false;
+                    while (!process.HasExited) {
+                        if (token.IsCancellationRequested) {
+                            canceled = true;
+                            break;
+                        }
+                        Thread.Sleep(100);
+                    }
+                    if (canceled || token.IsCancellationRequested) {
+                        try { if (!process.HasExited) process.Kill(); } catch { }
+                        try { process.WaitForExit(3000); } catch { }
+                        error = "canceled";
+                        return false;
+                    }
+                    string stderr = string.Empty;
+                    try {
+                        if (errTask.Wait(3000))
+                            stderr = errTask.Result;
+                    } catch { }
+                    int exitCode = -1;
+                    try { exitCode = process.ExitCode; } catch { }
+                    if (exitCode != 0) {
+                        error = SanitizeHlsLog(stderr);
+                        return false;
+                    }
+                    return File.Exists(tempPath) && new FileInfo(tempPath).Length > 0;
+                } catch (Exception ex) {
+                    error = ex.Message;
+                    return false;
+                } finally {
+                    lock (_FaststartLock) {
+                        if (object.ReferenceEquals(_FaststartCurrentProcess, process))
+                            _FaststartCurrentProcess = null;
+                    }
+                    try { if (!process.HasExited) process.Kill(); } catch { }
+                }
+            }
+        }
+
+        private static bool TryValidateFaststartOutput(string ffprobe, string tempPath,
+            HlsProbeResult expected, out string streamsDigest, out string error)
+        {
+            streamsDigest = null;
+            error = null;
+            try {
+                string args = "-v error -print_format json -show_format -show_streams "
+                    + QuoteProcessArgument(tempPath);
+                string stdout, stderr;
+                bool ran = RunProcessWithTimeout(ffprobe, args, HlsProbeTimeoutMs, out stdout, out stderr);
+                if (!ran || string.IsNullOrWhiteSpace(stdout)) {
+                    error = "ffprobe failed";
+                    return false;
+                }
+                JObject root = JObject.Parse(stdout);
+                JToken format = root["format"];
+                string formatName = format != null ? Convert.ToString(format["format_name"]) : string.Empty;
+                if (string.IsNullOrEmpty(formatName)
+                    || (formatName.IndexOf("mp4", StringComparison.OrdinalIgnoreCase) < 0
+                        && formatName.IndexOf("mov", StringComparison.OrdinalIgnoreCase) < 0)) {
+                    error = "container not mp4/mov";
+                    return false;
+                }
+                double duration = format != null ? ParseHlsDouble(format["duration"]) : 0;
+                double tolerance = Math.Max(0.5, expected.DurationSeconds * 0.01);
+                if (duration <= 0 || Math.Abs(duration - expected.DurationSeconds) > tolerance) {
+                    error = "duration mismatch";
+                    return false;
+                }
+                var streams = root["streams"] as JArray;
+                if (streams == null) {
+                    error = "no streams";
+                    return false;
+                }
+                int videoCount = 0, audioCount = 0;
+                int firstVideoWidth = 0, firstVideoHeight = 0;
+                var parts = new List<string>();
+                var outputTrackTypes = new List<string>();
+                foreach (JToken stream in streams) {
+                    string type = (Convert.ToString(stream["codec_type"]) ?? string.Empty).Trim().ToLowerInvariant();
+                    string codec = Convert.ToString(stream["codec_name"]) ?? string.Empty;
+                    int width = 0, height = 0;
+                    int.TryParse(Convert.ToString(stream["width"], CultureInfo.InvariantCulture),
+                        NumberStyles.Integer, CultureInfo.InvariantCulture, out width);
+                    int.TryParse(Convert.ToString(stream["height"], CultureInfo.InvariantCulture),
+                        NumberStyles.Integer, CultureInfo.InvariantCulture, out height);
+                    if (type == "video") {
+                        videoCount++;
+                        if (videoCount == 1) {
+                            int rotation = 0;
+                            var sideData = stream["side_data_list"] as JArray;
+                            if (sideData != null) {
+                                foreach (JToken sd in sideData) {
+                                    int parsed;
+                                    if (sd["rotation"] != null && int.TryParse(
+                                        Convert.ToString(sd["rotation"], CultureInfo.InvariantCulture),
+                                        NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                                        rotation = parsed;
+                                }
+                            }
+                            if (Math.Abs(rotation) % 180 == 90) {
+                                int swap = width;
+                                width = height;
+                                height = swap;
+                            }
+                            firstVideoWidth = width;
+                            firstVideoHeight = height;
+                        }
+                    } else if (type == "audio") {
+                        audioCount++;
+                    }
+                    if (!string.IsNullOrEmpty(type))
+                        outputTrackTypes.Add(type);
+                    parts.Add(type + ":" + codec + ":"
+                        + (type == "video" ? (width.ToString(CultureInfo.InvariantCulture) + "x"
+                            + height.ToString(CultureInfo.InvariantCulture)) : "-"));
+                }
+                if (videoCount != 1) {
+                    error = "video track count mismatch";
+                    return false;
+                }
+                if (audioCount != expected.AudioCount) {
+                    error = "audio track count mismatch";
+                    return false;
+                }
+                string outputTrackSignature = string.Join(",", outputTrackTypes.ToArray());
+                if (!string.Equals(outputTrackSignature, expected.TrackSignature, StringComparison.Ordinal)) {
+                    error = "track layout/order mismatch";
+                    return false;
+                }
+                if (firstVideoWidth != expected.Width || firstVideoHeight != expected.Height) {
+                    error = "video dimensions mismatch";
+                    return false;
+                }
+                parts.Sort(StringComparer.Ordinal);
+                streamsDigest = HlsSha256Hex(string.Join(";", parts.ToArray()));
+                return true;
+            } catch (Exception ex) {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 淘汰冷且未租用的已完成缓存，使 totalCompleted + neededBytes <= quota。
+        /// 热项：最近访问/生成未满最小驻留时间；正在 faststream 的项有 lease；二者绝不删除。
+        /// </summary>
+        private bool EvictFaststartColdLocked(long neededBytes, string protectedPath)
+        {
+            EnsureFaststartCacheReadyLocked();
+            var entries = new List<KeyValuePair<FileInfo, DateTime>>();
+            long total = 0;
+            foreach (string file in Directory.GetFiles(FaststartCacheDir, "fs-*.mp4")) {
+                var info = new FileInfo(file);
+                if (!info.Exists)
+                    continue;
+                if (info.Length <= 0) {
+                    try { info.Delete(); } catch { }
+                    continue;
+                }
+                total += info.Length;
+                if (protectedPath != null && string.Equals(file, protectedPath, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                DateTime lastUsed;
+                if (!_FaststartLastUsedUtc.TryGetValue(file, out lastUsed))
+                    lastUsed = info.LastWriteTimeUtc;
+                entries.Add(new KeyValuePair<FileInfo, DateTime>(info, lastUsed));
+            }
+            if (total + neededBytes <= _FaststartQuotaBytes)
+                return true;
+            entries.Sort((a, b) => a.Value.CompareTo(b.Value));
+            DateTime now = DateTime.UtcNow;
+            foreach (var pair in entries) {
+                if (total + neededBytes <= _FaststartQuotaBytes)
+                    break;
+                FileInfo info = pair.Key;
+                int leases;
+                if (_FaststartLeases.TryGetValue(info.FullName, out leases) && leases > 0)
+                    continue;
+                if (_FaststartMinResidencySeconds > 0
+                    && (now - pair.Value).TotalSeconds < _FaststartMinResidencySeconds)
+                    continue;
+                long length = info.Length;
+                try {
+                    info.Delete();
+                    string manifest = Path.ChangeExtension(info.FullName, ".json");
+                    if (File.Exists(manifest))
+                        File.Delete(manifest);
+                    _FaststartLastUsedUtc.Remove(info.FullName);
+                    total -= length;
+                    Interlocked.Increment(ref _FsStatEvictions);
+                    Interlocked.Increment(ref _FsStatDiskEvictions);
+                } catch { }
+            }
+            return total + neededBytes <= _FaststartQuotaBytes;
+        }
+
+        /// <summary>返回 true 表示因配额/热项暂不能提交，候选保留稍后重试。</summary>
+        private bool ProcessFaststartCandidate(FaststartCandidate candidate, CancellationToken token)
+        {
+            string tempPath = null;
+            var elapsed = Stopwatch.StartNew();
+            try {
+                string full;
+                long size, ticks;
+                if (!TryGetFaststartSourceIdentity(candidate.DataId, candidate.FullPath,
+                    out full, out size, out ticks))
+                    return false;
+                if (size != candidate.Size || ticks != candidate.MtimeTicks
+                    || !string.Equals(full, candidate.FullPath, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (size > _FaststartMaxSourceBytes)
+                    return false;
+                string baseName = FaststartBaseName(candidate.DataId, full, size, ticks);
+                string finalPath = Path.Combine(FaststartCacheDir, baseName + ".mp4");
+                string manifestPath = Path.Combine(FaststartCacheDir, baseName + ".json");
+                string readyPath;
+                if (IsFaststartReady(candidate.DataId, full, out readyPath))
+                    return false;
+
+                long moovOffset, mdatOffset;
+                if (!TryGetMp4TopLevelOffsets(full, out moovOffset, out mdatOffset)
+                    || moovOffset <= mdatOffset)
+                    return false;
+
+                try {
+                    string root = Path.GetPathRoot(FaststartCacheDir);
+                    var drive = new DriveInfo(root);
+                    long requiredFree = size + Math.Max(64L * 1024 * 1024, size / 20);
+                    if (drive.AvailableFreeSpace < requiredFree) {
+                        App.Logger?.Info("LAN faststart 跳过：卷剩余空间不足 dataId="
+                            + candidate.DataId.ToString(CultureInfo.InvariantCulture));
+                        return false;
+                    }
+                } catch { }
+
+                lock (_FaststartLock) {
+                    // 按源大小预留配额；若全是 hot/租用项则保留候选稍后重试，不挤掉正在播放的文件。
+                    if (!EvictFaststartColdLocked(size, finalPath))
+                        return true;
+                }
+
+                HlsProbeResult expected = GetHlsProbe(candidate.DataId, full);
+                if (expected == null || !expected.Success || token.IsCancellationRequested
+                    || !IsCandidateStillSame(candidate)
+                    || !IsFaststartTrackLayoutEligible(expected)
+                    || !string.Equals(expected.TrackSignature, candidate.TrackSignature, StringComparison.Ordinal))
+                    return false;
+
+                string ffmpeg = ResolveHlsFFmpegPath();
+                if (string.IsNullOrEmpty(ffmpeg))
+                    return false;
+                string ffprobe = ResolveHlsFFprobePath(ffmpeg);
+                if (string.IsNullOrEmpty(ffprobe))
+                    return false;
+
+                string tempName = baseName + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                tempPath = Path.Combine(FaststartCacheDir, tempName);
+                string args = "-hide_banner -loglevel error -nostdin -y -i " + QuoteProcessArgument(full)
+                    + " -map 0:v:0 -map 0:a:0? -sn -dn -c copy -movflags +faststart -f mp4 "
+                    + QuoteProcessArgument(tempPath);
+                string copyError;
+                bool copied = RunFaststartCopy(ffmpeg, args, tempPath, token, out copyError);
+                if (!copied) {
+                    if (token.IsCancellationRequested) {
+                        Interlocked.Increment(ref _FsStatCanceled);
+                    } else {
+                        Interlocked.Increment(ref _FsStatFailed);
+                        App.Logger?.Warn("LAN faststart 复制失败 dataId="
+                            + candidate.DataId.ToString(CultureInfo.InvariantCulture)
+                            + " reason=" + SanitizeHlsLog(copyError ?? "unknown"));
+                    }
+                    return false;
+                }
+                if (token.IsCancellationRequested || !IsCandidateStillSame(candidate))
+                    return false;
+
+                long outMoov, outMdat;
+                if (!TryGetMp4TopLevelOffsets(tempPath, out outMoov, out outMdat) || outMoov >= outMdat) {
+                    Interlocked.Increment(ref _FsStatFailed);
+                    App.Logger?.Warn("LAN faststart 校验失败：moov 不在 mdat 前 dataId="
+                        + candidate.DataId.ToString(CultureInfo.InvariantCulture));
+                    return false;
+                }
+                string digest, validateError;
+                if (!TryValidateFaststartOutput(ffprobe, tempPath, expected, out digest, out validateError)) {
+                    Interlocked.Increment(ref _FsStatFailed);
+                    App.Logger?.Warn("LAN faststart 校验失败 dataId="
+                        + candidate.DataId.ToString(CultureInfo.InvariantCulture)
+                        + " reason=" + SanitizeHlsLog(validateError ?? "unknown"));
+                    return false;
+                }
+
+                long cacheBytes = new FileInfo(tempPath).Length;
+                if (cacheBytes <= 0 || cacheBytes > _FaststartMaxSourceBytes) {
+                    Interlocked.Increment(ref _FsStatFailed);
+                    return false;
+                }
+                lock (_FaststartLock) {
+                    FaststartCandidate latest;
+                    if (token.IsCancellationRequested || !IsCandidateStillSame(candidate)
+                        || !_FaststartCandidates.TryGetValue(candidate.DataId, out latest)
+                        || !object.ReferenceEquals(latest, candidate))
+                        return false;
+                    if (!EvictFaststartColdLocked(cacheBytes, finalPath)) {
+                        // 临时文件在 finally 清理，候选保留稍后重试。
+                        return true;
+                    }
+                    int activeLeases;
+                    if (_FaststartLeases.TryGetValue(finalPath, out activeLeases) && activeLeases > 0)
+                        return true;
+                    if (File.Exists(finalPath))
+                        File.Delete(finalPath);
+                    if (File.Exists(manifestPath))
+                        File.Delete(manifestPath);
+                    File.Move(tempPath, finalPath);
+                    tempPath = null; // 已移入最终路径，finally 不再删除
+                    var manifest = new FaststartManifest {
+                        DataId = candidate.DataId,
+                        SourcePath = full,
+                        SourceSize = size,
+                        SourceMtimeUtcTicks = ticks,
+                        CacheBytes = cacheBytes,
+                        CacheFileName = Path.GetFileName(finalPath),
+                        StreamsDigest = digest,
+                        TrackLayoutEligible = true,
+                        TrackSignature = expected.TrackSignature,
+                        GeneratedUtc = DateTime.UtcNow
+                    };
+                    string manifestTemp = manifestPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try {
+                        File.WriteAllText(manifestTemp,
+                            JsonConvert.SerializeObject(manifest), FaststartUtf8NoBom);
+                        File.Move(manifestTemp, manifestPath);
+                    } catch {
+                        try { if (File.Exists(manifestTemp)) File.Delete(manifestTemp); } catch { }
+                        try { if (File.Exists(finalPath)) File.Delete(finalPath); } catch { }
+                        Interlocked.Increment(ref _FsStatFailed);
+                        return false;
+                    }
+                    _FaststartLastUsedUtc[finalPath] = DateTime.UtcNow;
+                    Interlocked.Increment(ref _FsStatCompleted);
+                }
+                App.Logger?.Info("LAN faststart 完成 dataId="
+                    + candidate.DataId.ToString(CultureInfo.InvariantCulture)
+                    + " bytes=" + cacheBytes.ToString(CultureInfo.InvariantCulture)
+                    + " elapsedMs=" + elapsed.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture));
+                return false;
+            } catch (Exception ex) {
+                if (token.IsCancellationRequested)
+                    Interlocked.Increment(ref _FsStatCanceled);
+                else
+                    Interlocked.Increment(ref _FsStatFailed);
+                App.Logger?.Warn("LAN faststart 异常 dataId="
+                    + candidate.DataId.ToString(CultureInfo.InvariantCulture)
+                    + " type=" + ex.GetType().Name);
+                return false;
+            } finally {
+                if (tempPath != null) {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                }
+            }
+        }
+
+        private bool TryAcquireFaststartLease(long dataId, string sourcePath, out string cachePath)
+        {
+            cachePath = null;
+            lock (_FaststartLock) {
+                EnsureFaststartCacheReadyLocked();
+                string readyPath;
+                if (!IsFaststartReady(dataId, sourcePath, out readyPath))
+                    return false;
+                int count;
+                _FaststartLeases.TryGetValue(readyPath, out count);
+                _FaststartLeases[readyPath] = count + 1;
+                _FaststartLastUsedUtc[readyPath] = DateTime.UtcNow;
+                cachePath = readyPath;
+                return true;
+            }
+        }
+
+        private void ReleaseFaststartLease(string cachePath)
+        {
+            if (string.IsNullOrEmpty(cachePath))
+                return;
+            lock (_FaststartLock) {
+                int count;
+                if (_FaststartLeases.TryGetValue(cachePath, out count)) {
+                    if (count <= 1)
+                        _FaststartLeases.Remove(cachePath);
+                    else
+                        _FaststartLeases[cachePath] = count - 1;
+                }
+                _FaststartLastUsedUtc[cachePath] = DateTime.UtcNow;
+            }
+        }
+
+        /// <summary>GET/HEAD /faststream/{dataId}：仅从已完成的 faststart 缓存文件读，Range/HEAD 语义同 /stream，不回退原文件。</summary>
+        private void HandleFaststream(HttpRequest request, HttpResponse response, string path)
+        {
+            long dataId = ParseLong(path.Substring("/faststream/".Length), 0);
+            response.StreamInfo = BuildStreamTelemetry(request, dataId);
+            if (dataId <= 0) {
+                WriteError(response, 400, "invalid dataId");
+                return;
+            }
+            Video video;
+            try {
+                video = MapperManager.videoMapper?.SelectVideoByID(dataId);
+            } catch {
+                WriteError(response, 500, "video lookup failed");
+                return;
+            }
+            if (video == null || string.IsNullOrEmpty(video.Path)) {
+                WriteError(response, 404, "faststart cache unavailable");
+                return;
+            }
+            string cachePath;
+            if (!TryAcquireFaststartLease(dataId, video.Path, out cachePath)) {
+                WriteError(response, 404, "faststart cache unavailable");
+                return;
+            }
+            try {
+                // 缓存统一是 -c copy 重封装的标准 MP4；即使源扩展名是 .mov，faststream 也固定 video/mp4。
+                response.WriteFileRange(cachePath,
+                    request.Headers.ContainsKey("Range") ? request.Headers["Range"] : null,
+                    "video/mp4");
+            } finally {
+                ReleaseFaststartLease(cachePath);
+            }
+        }
+
+        private object FaststartStatsSnapshot()
+        {
+            int pending, leases = 0, rawActive;
+            long completedBytes = 0;
+            int completedFiles = 0;
+            lock (_FaststartLock) {
+                pending = _FaststartCandidates.Count;
+                foreach (int count in _FaststartLeases.Values)
+                    leases += count;
+                rawActive = Volatile.Read(ref _FaststartRawActive);
+                try {
+                    if (Directory.Exists(FaststartCacheDir)) {
+                        foreach (string file in Directory.GetFiles(FaststartCacheDir, "fs-*.mp4")) {
+                            try {
+                                var info = new FileInfo(file);
+                                if (info.Exists) {
+                                    completedBytes += info.Length;
+                                    completedFiles++;
+                                }
+                            } catch { }
+                        }
+                    }
+                } catch { }
+            }
+            return new {
+                completed = Interlocked.Read(ref _FsStatCompleted),
+                candidates = Interlocked.Read(ref _FsStatCandidates),
+                failed = Interlocked.Read(ref _FsStatFailed),
+                canceled = Interlocked.Read(ref _FsStatCanceled),
+                evictions = Interlocked.Read(ref _FsStatEvictions),
+                diskEvictions = Interlocked.Read(ref _FsStatDiskEvictions),
+                pending = pending,
+                leases = leases,
+                rawActive = rawActive,
+                idleSeconds = _FaststartIdleSeconds,
+                minResidencySeconds = _FaststartMinResidencySeconds,
+                quotaBytes = _FaststartQuotaBytes,
+                maxSourceBytes = _FaststartMaxSourceBytes,
+                completedFiles = completedFiles,
+                completedBytes = completedBytes
+            };
         }
 
         #endregion

@@ -113,7 +113,7 @@
 5. **强调色只用一个**。多个高饱和色并存会让人无法判断哪个是重要信号。
 
 想验证颜色是否协调，可把新配色的 `accent` 和 `bg.base` 放到
-[ui-ux-pro-max](file://C:/Users/user/.agents/skills/ui-ux-pro-max) 技能里查对比度与搭配建议。
+`ui-ux-pro-max` 技能里查对比度与搭配建议。
 
 ---
 

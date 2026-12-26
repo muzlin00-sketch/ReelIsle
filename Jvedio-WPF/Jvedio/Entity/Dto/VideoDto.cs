@@ -54,6 +54,12 @@ namespace Jvedio.Entity.Dto
         public List<string> Tags { get; set; } = new List<string>();
 
         /// <summary>
+        /// 桌面自定义标签（<c>metadata_to_label</c>），与上方标签戳 <see cref="Tags"/> 不是同一套数据。
+        /// 默认空列表；网页详情在「自定义标签」分区展示。
+        /// </summary>
+        public List<string> Labels { get; set; } = new List<string>();
+
+        /// <summary>
         /// 类别 token 列表。
         /// <para>
         /// 来源是库里的 <c>metadata.Genre</c>：以 <c>'\u0007'</c>（<c>ConstValues.Separator</c>）
@@ -78,10 +84,10 @@ namespace Jvedio.Entity.Dto
         /// </summary>
         public string Folder { get; set; }
 
-        /// <summary>小图（卡片封面）URL</summary>
+        /// <summary>小图（卡片封面）URL，带 <c>?v=&lt;version&gt;</c> 缓存版本查询</summary>
         public string SmallImageUrl { get; set; }
 
-        /// <summary>大图（海报）URL</summary>
+        /// <summary>大图（海报）URL，带 <c>?v=&lt;version&gt;</c> 缓存版本查询</summary>
         public string BigImageUrl { get; set; }
 
         /// <summary>是否存在分段视频</summary>
@@ -121,6 +127,47 @@ namespace Jvedio.Entity.Dto
 
         /// <summary>原始文件路径（桌面端调试用，平板端可忽略）</summary>
         public string FilePath { get; set; }
+
+        /// <summary>
+        /// 原画之外的可选播放档位。源探测失败时为 null，不影响 <see cref="StreamUrl"/> 原画直出。
+        /// </summary>
+        public VideoPlaybackDto Playback { get; set; }
+    }
+
+    /// <summary>
+    /// 影片可选的按需 HLS 转码信息。原画不在 <see cref="Renditions"/> 中，由前端继续使用 StreamUrl。
+    /// </summary>
+    public class VideoPlaybackDto
+    {
+        public int Width { get; set; }
+
+        public int Height { get; set; }
+
+        public int BitrateKbps { get; set; }
+
+        /// <summary>源片帧率异常提示；无问题时为空串。</summary>
+        public string Warning { get; set; } = string.Empty;
+
+        /// <summary>按画质从高到低排列，不含原画。</summary>
+        public List<VideoRenditionDto> Renditions { get; set; } = new List<VideoRenditionDto>();
+    }
+
+    /// <summary>
+    /// 一个可选 HLS 转码档位（含不规则源片的兼容重编码档）。
+    /// </summary>
+    public class VideoRenditionDto
+    {
+        public string Key { get; set; }
+
+        public string Label { get; set; }
+
+        public int Width { get; set; }
+
+        public int Height { get; set; }
+
+        public int BitrateKbps { get; set; }
+
+        public string PlaylistUrl { get; set; }
     }
 
     /// <summary>
