@@ -1,6 +1,6 @@
-# Jvedio 维护版
+# 片屿 ReelIsle
 
-[![build](https://github.com/muzlin00-sketch/Jvedio-open/actions/workflows/build.yml/badge.svg)](https://github.com/muzlin00-sketch/Jvedio-open/actions/workflows/build.yml)
+[![build](https://github.com/muzlin00-sketch/ReelIsle/actions/workflows/build.yml/badge.svg)](https://github.com/muzlin00-sketch/ReelIsle/actions/workflows/build.yml)
 [![license](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](#构建)
 
@@ -12,21 +12,25 @@
 普通影片（电影 / 剧集 / 动画）也能用：内置豆瓣 / TMDB / Bangumi 三个刮削源，按文件名自动匹配。
 
 本仓库是 [hitchao/Jvedio](https://github.com/hitchao/Jvedio)（GPL-3.0，上游已归档）的**修改版**，
-在上游基础上做了较多重构与功能补充。构建环境与工具链见 [MAINTAINING.md](MAINTAINING.md)，
+自 2026-12-27 起以**片屿 / ReelIsle**发布（日历版本 `2026.12.0`，承接维护版 5.4 全部功能）。
+上游基础上做了较多重构与功能补充，构建环境与工具链见 [MAINTAINING.md](MAINTAINING.md)，
 历史改动记录见 [项目文档/维护/历史改动.md](项目文档/维护/历史改动.md)，对外可见的变化见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 下载
+## 下载（ReelIsle 2026.12.0）
 
 | 版本 | 适合谁 | 文件 |
 |---|---|---|
-| **安装版**（推荐，双击装完就能用） | 不想折腾目录，要开始菜单快捷方式和卸载 | [Jvedio-5.4-setup-win-x64.exe](https://github.com/muzlin00-sketch/Jvedio-open/releases/download/v5.4.0/Jvedio-5.4-setup-win-x64.exe) |
-| **便携版**（解压即用） | 放 U 盘、多台机器拷着用、不想装 | [Jvedio-5.4-portable-win-x64.zip](https://github.com/muzlin00-sketch/Jvedio-open/releases/download/v5.4.0/Jvedio-5.4-portable-win-x64.zip) |
+| **安装版**（推荐，双击装完就能用） | 不想折腾目录，要开始菜单快捷方式和卸载 | [ReelIsle-2026.12-setup-win-x64.exe](https://github.com/muzlin00-sketch/ReelIsle/releases/download/v2026.12.0/ReelIsle-2026.12-setup-win-x64.exe) |
+| **便携版**（解压即用） | 放 U 盘、多台机器拷着用、不想装 | [ReelIsle-2026.12-portable-win-x64.zip](https://github.com/muzlin00-sketch/ReelIsle/releases/download/v2026.12.0/ReelIsle-2026.12-portable-win-x64.zip) |
 
-两个包内容完全一样。安装版只是把便携版解压到 `%LOCALAPPDATA%\Programs\Jvedio`，建开始菜单快捷方式，
-**不需要管理员权限**，也不会往系统目录写东西。
+安装版与便携版内容一致。安装版使用独立 AppId，装到 `%LOCALAPPDATA%\Programs\ReelIsle`，建开始菜单快捷方式，
+**不需要管理员权限**，也不会往系统目录写东西；可与旧 Jvedio 安装并存，不覆盖旧安装目录。
+首次启动由 `LegacyDataImporter` 从旧安装**只读**复制到新目录的 staging，逐文件校验 SHA-256/长度并对数据库做 SQLite `PRAGMA integrity_check`，通过后整目录切换提交；旧安装保持原样，作为独立回滚点（不自动另建备份）。旧版仍在运行、旧库损坏或目标空间不足时以退出码 2 阻断启动，不新建库、不改旧数据，隔离失败副本，排除后重启重试；没有旧安装时直接使用新库。迁移细节与兼容键见[部署当前快照](项目文档/部署.md)。
 
-> **Release v5.4.0 的两个附件已于 2026-12-26 更新**：由最终 Release 重建，安装版与便携版内容一致；
-> 源码及本次变更见 [部署验收快照](项目文档/部署.md) 与 [CHANGELOG](CHANGELOG.md)。
+> **Release v2026.12.0** 是片屿 / ReelIsle 品牌首版；内置自动更新与公告检查已停用，更新请手动查看[本项目 Releases](https://github.com/muzlin00-sketch/ReelIsle/releases)；源码及变更见[部署与当前快照](项目文档/部署.md)与 [CHANGELOG](CHANGELOG.md)。
+> 旧版 `v5.4.0` 附件保留在 GitHub Release 历史中，不覆盖也不删除。
+
+> **本次最终冻结（2026-12-27 02:29）**：便携版 `11,628,420 B`，SHA-256 `17d1b7de81198ef3cb2e7c3981ad78f5531135bf0867a0a20c4d85373c2d3687`（同 Release 另附 `.zip.sha256` 105 B 校验文件，内容匹配）；安装版 `10,080,247 B`，SHA-256 `d0120e242f45893b9e6ca3b227985d89be18fca897159779f98f51c2a399fd85`。最终版本 `2026.12.0.0`、发布日期 `2026-12-27`。构建/迁移/UI 回归与「实际交互安装/卸载未验证」等完整边界见[部署当前快照](项目文档/部署.md)。
 
 > **第一次运行会被拦一下**：安装包没有数字签名，Windows 会弹「已保护你的电脑」→ 点「更多信息」→「仍要运行」。
 > 介意的可以直接用便携版。
@@ -34,7 +38,17 @@
 > **卸载不会删 `data\`**：影片库、封面、日志都在程序目录下的 `data\` 里，卸载只删程序文件。
 > 确认不要了再手动删这个目录。
 
+### 旧版下载（历史，保留旧名）
+
+| 旧版本 | 文件 |
+|---|---|
+| Jvedio 维护版 5.4.0（2026-12-26 更新） | [Jvedio-5.4-setup-win-x64.exe](https://github.com/muzlin00-sketch/Jvedio-open/releases/download/v5.4.0/Jvedio-5.4-setup-win-x64.exe) · [Jvedio-5.4-portable-win-x64.zip](https://github.com/muzlin00-sketch/Jvedio-open/releases/download/v5.4.0/Jvedio-5.4-portable-win-x64.zip) |
+
+> 旧仓库改名为 `ReelIsle` 后，旧链接由 GitHub 重定向；旧版仅供回滚/历史参考。
+
 ## 截图
+
+<sub>以下截图记录自改名前界面；当前片屿 / ReelIsle 品牌资源与视觉以发布构建为准。</sub>
 
 ![主界面](docs/images/main-window.png)
 
@@ -59,7 +73,7 @@
 - **番号插件开箱可用**：仓库自带 JavBus / JavDB / JavLibrary / FC2 四个番号插件，
   JavBus 默认启用、免 Cookie 就能出结果，装好就能刮番号；其余三个预填地址，勾上即可。
   配置与排查见 [项目文档/刮削与插件.md](项目文档/刮削与插件.md)。
-- **闭源依赖替换**：`SuperUtils` 由源码重建（`Jvedio-WPF/Jvedio.SuperUtils`），
+- **闭源依赖替换**：`SuperUtils` 由源码重建（`ReelIsle-WPF/ReelIsle.SuperUtils`），
   原先闭源的 USN 文件枚举改用自研实现，详见 [项目文档/闭源依赖替换.md](项目文档/闭源依赖替换.md)。
 
 ## 构建
@@ -68,7 +82,7 @@
 
 - Windows 10/11
 - .NET Framework 4.7.2 开发工具（提供 `MSBuild.exe`，路径 `%WINDIR%\Microsoft.NET\Framework\v4.0.30319`）
-- .NET SDK 6.0+（构建 `Jvedio.Core`，netstandard2.0 项目）
+- .NET SDK 6.0+（构建 `ReelIsle.Core`，netstandard2.0 项目）
 - PowerShell 7（`pwsh`）
 - 首次构建需要联网（NuGet 还原）
 
@@ -77,12 +91,12 @@ pwsh -NoProfile -File .\build.ps1                  # Debug
 pwsh -NoProfile -File .\build.ps1 -Configuration Release
 ```
 
-产物在 `Jvedio-WPF\Jvedio\bin\<Configuration>\Jvedio.exe`。构建顺序由脚本保证：
-`Jvedio.SuperUtils` → `Jvedio.Core` → `Jvedio`，手动构建时不要颠倒。
+产物在 `ReelIsle-WPF\ReelIsle\bin\<Configuration>\ReelIsle.exe`。构建顺序由脚本保证：
+`ReelIsle.SuperUtils` → `ReelIsle.Core` → `ReelIsle`，手动构建时不要颠倒。
 
 ## 运行
 
-直接运行 `Jvedio.exe`。首次启动会引导选择影片库目录；手机端在桌面端「设置 → 基本 → 手机网页版」勾选「启动局域网服务」后，
+直接运行 `ReelIsle.exe`。首次启动会引导选择影片库目录；手机端在桌面端「设置 → 基本 → 手机网页版」勾选「启动局域网服务」后，
 地址会显示在同一页（可一键复制），手机浏览器打开它即可。手机端排障见 [MOBILE-GUIDE.md](MOBILE-GUIDE.md)。
 
 运行数据（数据库、封面、日志）在程序目录的 `data\` 下，不进仓库。
@@ -113,7 +127,7 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 | 改过什么、为什么、当时怎么验证的 | [项目文档/维护/历史改动.md](项目文档/维护/历史改动.md) |
 | 闭源二进制还剩哪些、替换到哪一步 | [项目文档/闭源依赖替换.md](项目文档/闭源依赖替换.md) |
 | 打包与部署 | [项目文档/部署.md](项目文档/部署.md) |
-| 插件格式（刮削器 / 皮肤） | [Jvedio-WPF/Document/Document.md](Jvedio-WPF/Document/Document.md) |
+| 插件格式（刮削器 / 皮肤，上游历史原文） | [ReelIsle-WPF/Document/Document.md](ReelIsle-WPF/Document/Document.md) |
 | 手机端怎么用、打不开怎么排查 | [MOBILE-GUIDE.md](MOBILE-GUIDE.md) |
 | 怎么参与开发 | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
@@ -121,7 +135,7 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 
 刮削分两条路：
 
-1. **内置刮削器（普通影片）**：源码在 `Jvedio-WPF/Jvedio/Core/Crawler/Builtin/`，内置豆瓣 / TMDB / Bangumi，
+1. **内置刮削器（普通影片）**：源码在 `ReelIsle-WPF/ReelIsle/Core/Crawler/Builtin/`，内置豆瓣 / TMDB / Bangumi，
    按文件名解析标题与年份后自动匹配，无需安装任何插件。TMDB 需要在设置里填自己申请的免费 API Key，
    豆瓣与 Bangumi 免 Key。命中即停止，未命中再回落到插件。
 2. **番号插件（番号类）**：程序启动时从 `plugins/crawlers/<插件名>/` 加载 DLL，
@@ -136,16 +150,17 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 
 | 路径 | 说明 |
 |---|---|
-| `Jvedio-WPF/Jvedio/` | 主程序（WPF）：界面、业务逻辑、内嵌 HTTP 服务、内置刮削器 |
-| `Jvedio-WPF/Jvedio.Core/` | 跨平台核心库（netstandard2.0），不含 WPF 与闭源依赖 |
-| `Jvedio-WPF/Jvedio.SuperUtils/` | 自建 `SuperUtils.dll` 源码（替代闭源二进制） |
-| `Jvedio-WPF/Jvedio.Test/` | 测试工程（大文件样本不入库，见其 README） |
-| `Jvedio-WPF/Document/` | 设计文档、插件示例、上游 Wiki |
+| `ReelIsle-WPF/ReelIsle/` | 主程序（WPF）：界面、业务逻辑、内嵌 HTTP 服务、内置刮削器 |
+| `ReelIsle-WPF/ReelIsle/README.md` | 上游历史原文 `# Jvedio-WPF`，保留原内容（历史名不作漏改） |
+| `ReelIsle-WPF/ReelIsle.Core/` | 跨平台核心库（netstandard2.0），不含 WPF 与闭源依赖 |
+| `ReelIsle-WPF/ReelIsle.SuperUtils/` | 自建 `SuperUtils.dll` 源码（替代闭源二进制） |
+| `ReelIsle-WPF/ReelIsle.Test/` | 测试工程（大文件样本不入库，见其 README） |
+| `ReelIsle-WPF/Document/` | 设计文档、插件示例、上游 Wiki |
 | `plugins/crawlers/` | 自带的四个番号插件（bus / db / library / fc2，来自上游插件仓库，原样分发） |
 | `项目文档/` | 项目总览、踩坑约定、设计规范、部署、模块文档 |
 | `build.ps1` | 一键构建脚本 |
 | `MAINTAINING.md` | 构建环境、工具链与目录说明 |
-| `release/` | 当前便携版 zip 与安装版 exe（Release v5.4.0 附件） |
+| `release/` | 当前 ReelIsle 便携版 zip 与安装版 exe（2026.12.0） |
 
 ## 参与开发
 
@@ -154,7 +169,7 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 
 ## 许可证
 
-[GPL-3.0](LICENSE)。本仓库为修改版，原始版权归 Jvedio 作者所有，
+[GPL-3.0](LICENSE)。本仓库为修改版，原始版权归 Jvedio 作者所有；片屿 / ReelIsle 是维护分支的现用名，不改变上游版权与归属。
 第三方二进制组件的来源与许可证见 [NOTICE.md](NOTICE.md)。
 
 ## 安全

@@ -8,4 +8,4 @@
 
 [allowlist]
 description = "XAML 颜色定义误报"
-paths = ['''Jvedio-WPF/Jvedio/CustomStyle/Tokens/Primitive\.xaml''']
+paths = ['''ReelIsle-WPF/ReelIsle/CustomStyle/Tokens/Primitive\.xaml''']

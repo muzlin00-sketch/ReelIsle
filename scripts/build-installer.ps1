@@ -1,17 +1,19 @@
-# 用便携版发布包打一个安装包（Inno Setup）
+# 用便携版发布包打一个安装包（Inno Setup）—— 片屿 ReelIsle
 #
 # 用法：
 #   pwsh -NoProfile -File .\scripts\build-installer.ps1
-#   pwsh -NoProfile -File .\scripts\build-installer.ps1 -Version 5.4
+#   pwsh -NoProfile -File .\scripts\build-installer.ps1 -Version 2026.12 -AppVersion 2026.12.0
 #
 # 前置：装了 Inno Setup 6（winget install JRSoftware.InnoSetup）。
-# 输入：release\Jvedio-<版本>-portable-win-x64.zip
-# 输出：release\Jvedio-<版本>-setup-win-x64.exe
+# 输入：release\ReelIsle-<短版本>-portable-win-x64.zip（默认 2026.12）
+# 输出：release\ReelIsle-<短版本>-setup-win-x64.exe
 #
-# 安装包不签名，首次运行会有 SmartScreen 提示，README 里写了怎么过。
+# 安装器使用新 AppId、默认装到 %LOCALAPPDATA%\Programs\ReelIsle，与旧 Jvedio 安装并存：
+# 不覆盖、不卸载、不关闭旧版。安装包不签名，首次运行会有 SmartScreen 提示，README 里写了怎么过。
 
 param(
-    [string]$Version = '5.4',
+    [string]$Version = '2026.12',
+    [string]$AppVersion = '2026.12.0',
     [string]$PortableZip = ''
 )
 
@@ -23,7 +25,7 @@ $installerDir = Join-Path $repoRoot 'scripts\installer'
 $stageDir = Join-Path $releaseDir '_stage_installer'
 
 if (-not $PortableZip) {
-    $PortableZip = Join-Path $releaseDir "Jvedio-$Version-portable-win-x64.zip"
+    $PortableZip = Join-Path $releaseDir "ReelIsle-$Version-portable-win-x64.zip"
 }
 if (-not (Test-Path -LiteralPath $PortableZip)) {
     throw "找不到便携版发布包：$PortableZip（先跑 scripts\repack-release.ps1）"
@@ -42,30 +44,34 @@ if (-not $iscc) {
 
 Write-Host "[1/3] 解压便携版到暂存目录 ..."
 if (Test-Path -LiteralPath $stageDir) {
+    $stageFull = [IO.Path]::GetFullPath($stageDir)
+    $expected = [IO.Path]::GetFullPath((Join-Path $releaseDir '_stage_installer'))
+    if ($stageFull -ne $expected) { throw "暂存目录异常，拒绝清理：$stageFull" }
     Remove-Item -LiteralPath $stageDir -Recurse -Force
 }
 Expand-Archive -LiteralPath $PortableZip -DestinationPath $stageDir -Force
-$exePath = Join-Path $stageDir 'Jvedio.exe'
+$exePath = Join-Path $stageDir 'ReelIsle.exe'
 if (-not (Test-Path -LiteralPath $exePath)) {
-    throw "暂存目录里没有 Jvedio.exe，发布包结构不对：$stageDir"
+    throw "暂存目录里没有 ReelIsle.exe，发布包结构不对：$stageDir"
 }
 $exeSize = (Get-Item -LiteralPath $exePath).Length
-Write-Host "      Jvedio.exe = $exeSize 字节"
+Write-Host "      ReelIsle.exe = $exeSize 字节"
 
 Write-Host "[2/3] 编译安装包 ..."
-$issPath = Join-Path $installerDir 'Jvedio.iss'
-& $iscc "/DSourceDir=$stageDir" "/DOutputDir=$releaseDir" "/DAppVersion=$Version" $issPath
+$issPath = Join-Path $installerDir 'ReelIsle.iss'
+& $iscc "/DSourceDir=$stageDir" "/DOutputDir=$releaseDir" "/DAppVersion=$AppVersion" "/DShortVersion=$Version" $issPath
 if ($LASTEXITCODE -ne 0) {
     throw "ISCC 编译失败，退出码 $LASTEXITCODE"
 }
 
 Write-Host '[3/3] 校验产物 ...'
-$setupPath = Join-Path $releaseDir "Jvedio-$Version-setup-win-x64.exe"
+$setupPath = Join-Path $releaseDir "ReelIsle-$Version-setup-win-x64.exe"
 if (-not (Test-Path -LiteralPath $setupPath)) {
     throw "没有生成安装包：$setupPath"
 }
 $setupSize = (Get-Item -LiteralPath $setupPath).Length
 Write-Host ("      安装包: {0}  ({1:N2} MB)" -f $setupPath, ($setupSize / 1MB))
+Write-Host ("      SHA-256: {0}" -f (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash)
 
 Remove-Item -LiteralPath $stageDir -Recurse -Force
 Write-Host '      已清理暂存目录'

@@ -9,7 +9,7 @@
 |---|---|
 | Windows 10/11 | 桌面端只能在 Windows 上构建 |
 | .NET Framework 4.7.2 开发工具 | 提供 `%WINDIR%\Microsoft.NET\Framework\v4.0.30319\MSBuild.exe` |
-| .NET SDK 6.0+ | 构建 `Jvedio.Core`（netstandard2.0，SDK 风格项目） |
+| .NET SDK 6.0+ | 构建 `ReelIsle.Core`（netstandard2.0，SDK 风格项目） |
 | PowerShell 7 | 构建脚本用 `pwsh` 运行 |
 | 网络 | 首次构建要还原 NuGet 包 |
 
@@ -20,10 +20,10 @@ pwsh -NoProfile -File .\build.ps1                       # Debug
 pwsh -NoProfile -File .\build.ps1 -Configuration Release
 ```
 
-产物：`Jvedio-WPF\Jvedio\bin\<Configuration>\Jvedio.exe`。
+产物：`ReelIsle-WPF\ReelIsle\bin\<Configuration>\ReelIsle.exe`。
 
-构建顺序由脚本保证，**不要颠倒**：`Jvedio.SuperUtils` → `Jvedio.Core` → `Jvedio`。
-手动单独构建主项目时，如果改过 `Jvedio.Core` 里的文件，必须先重建 Core，否则主程序引用的还是旧 DLL，
+构建顺序由脚本保证，**不要颠倒**：`ReelIsle.SuperUtils` → `ReelIsle.Core` → `ReelIsle`。
+手动单独构建主项目时，如果改过 `ReelIsle.Core` 里的文件，必须先重建 Core，否则主程序引用的还是旧 DLL，
 表现为"代码改了但行为没变"。
 
 运行数据（数据库、封面、日志）在程序目录的 `data\` 下，**不要提交**。
@@ -35,7 +35,7 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 | 任何代码改动 | [项目文档/踩坑约定.md](项目文档/踩坑约定.md)（跨模块陷阱清单，多数坑都在这里） |
 | 手机网页版 / 播放器 / 投屏 | [项目文档/modules/](项目文档/modules/) 对应模块文档 |
 | UI / 配色 / 动效 | [项目文档/设计规范.md](项目文档/设计规范.md)、[THEME-GUIDE.md](THEME-GUIDE.md) |
-| 构建环境、闭源依赖、历史决策 | [MAINTAINING.md](MAINTAINING.md) |
+| 构建环境、目录与工具链 | [MAINTAINING.md](MAINTAINING.md)（历史决策看[维护/历史改动.md](项目文档/维护/历史改动.md)，闭源替换看[闭源依赖替换.md](项目文档/闭源依赖替换.md)） |
 | 项目结构、技术栈、路由对照 | [项目文档/项目总览.md](项目文档/项目总览.md) |
 
 ## 4. 提交约定
@@ -57,7 +57,7 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 
 用 issue 模板，尽量带上：
 
-- 版本（`Jvedio.exe` 文件属性里的版本号）
+- 版本（`ReelIsle.exe` 文件属性里的版本号）
 - 复现步骤，最好有截图或日志（`data\<用户名>\logs\`）
 - 涉及手机端时说明手机型号、浏览器、是否同一局域网
 
@@ -68,7 +68,7 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 - 普通影片的刮削走**内置源**：实现 `Core/Crawler/Builtin/IBuiltinCrawler`，参考 `DoubanCrawler`。
   返回值是"键名 = `Video` 实体属性名"的字典，`Title` 非空才算命中。
 - 番号类站点走**插件**：实现 `CommonNet.Crawler.ICrawler`，格式见
-  [Jvedio-WPF/Document/Document.md](Jvedio-WPF/Document/Document.md)。仓库不收录第三方站点插件。
+  [ReelIsle-WPF/Document/Document.md](ReelIsle-WPF/Document/Document.md)。仓库不收录第三方站点插件。
 - 新增匹配规则时，务必同时更新 `项目文档/踩坑约定.md` 里对应的条目。
 
 ## 8. 代码风格

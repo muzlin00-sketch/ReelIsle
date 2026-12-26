@@ -4,6 +4,18 @@
 
 ---
 
+## 零、片屿 / ReelIsle 品牌资产
+
+当前品牌为片屿 / ReelIsle。仓库中已存在的品牌资源包括：
+
+- 桌面图标：`ReelIsle-WPF/ReelIsle/Resources/ReelIsle.ico`
+- 品牌图：`ReelIsle-WPF/ReelIsle/Resources/Picture/ReelIsle.png`
+- 顶栏标识/标题图：`ReelIsle-WPF/ReelIsle/Resources/Picture/logo.png`、`Title.png`
+
+移动端页面已内联片屿 ReelIsle 标识与文案；下述 `Data\theme.json` 仍是桌面端自定义主题的入口，不会改移动端内联 CSS。品牌配色与自定义主题的具体色值以当前构建资源和 `Resources/Web/index.html` 的 `:root` 为准。
+
+---
+
 ## 一、文件位置
 
 ```

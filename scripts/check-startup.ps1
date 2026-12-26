@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Jvedio 启动自检：端口存活 + 页面/接口可达 + 今日日志无 SQL 列错误。
+    ReelIsle 启动自检：端口存活 + 页面/接口可达 + 今日日志无 SQL 列错误。
 
 .DESCRIPTION
     「端口活着」不等于「程序能用」。列表查询列名写错时（历史上把 metadata_video.ExtraInfo
@@ -21,10 +21,10 @@
     程序目录（含 data\ 的那一层）。给了才做日志检查；不给只查 HTTP 层。
 
 .EXAMPLE
-    pwsh -NoProfile -File .\scripts\check-startup.ps1 -Port 5201 -AppDir 'D:\app\Jvedio-dev'
+    pwsh -NoProfile -File .\scripts\check-startup.ps1 -Port 5201 -AppDir 'D:\app\ReelIsle-dev'
 
 .EXAMPLE
-    pwsh -NoProfile -File .\scripts\check-startup.ps1 -Port 5200 -AppDir 'D:\app\Jvedio-5.4'
+    pwsh -NoProfile -File .\scripts\check-startup.ps1 -Port 5200 -AppDir 'D:\app\ReelIsle'
 #>
 param(
     [int]$Port = 5201,
@@ -45,7 +45,7 @@ function Get-Http([string]$url) {
     }
 }
 
-Write-Host "== Jvedio 启动自检 $base =="
+Write-Host "== ReelIsle 启动自检 $base =="
 
 # 1. 端口
 if (Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue) {

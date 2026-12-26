@@ -3,7 +3,40 @@
 本文件记录对外可见的变化。构建环境与目录说明见 [MAINTAINING.md](MAINTAINING.md)，
 历史改动记录见 [项目文档/维护/历史改动.md](项目文档/维护/历史改动.md)，跨模块陷阱清单在 [项目文档/踩坑约定.md](项目文档/踩坑约定.md)。
 
-版本号沿用上游的 `5.4`，小改动不单独升版本。
+自 `2026.12.0` 起采用日历版本：PE 四段文件版本 `2026.12.0.0`，包/安装器短版本 `2026.12`，GitHub Release tag `v2026.12.0`。上游 5.4 及更早的维护版条目作为历史保留在下方。
+
+## 2026.12.0（片屿 / ReelIsle 品牌首版，2026-12-27）
+
+> 片屿 / ReelIsle 品牌首版（发布日期 2026-12-27），日历版本从头计；**承接维护版 5.4 全部功能**，版本号重置不代表功能回退。当前构建、资产与验收记录见[部署当前快照](项目文档/部署.md)。
+
+### 改名与发布
+
+- 产品名改为**片屿 / ReelIsle**；主程序与 Windows 进程为 `ReelIsle.exe`，核心库/项目为 `ReelIsle.Core`、`ReelIsle.SuperUtils`、`ReelIsle.Test`，源码路径为 `ReelIsle-WPF/`。程序集输出与插件 ABI 中必须保留的第三方/契约名不变（如 `SuperUtils.dll`、`SuperControls.Style.dll`、`CommonNet.dll`、四个插件原始 DLL、`Jvedio.CommonNet.Crawler.AbstractCrawler` 等）。
+- 新品牌资源为 `ReelIsle.ico`、`Resources/Picture/ReelIsle.png`、`logo.png`、`Title.png`，视觉方向为深海青 + 珊瑚橙；移动端同步更新页面标识/标题/提示与本地存储主键。
+- 安装器使用独立 AppId `{B4E7C9A2-3F61-4D8A-9C52-6E1F0D7A8B93}`，显示名「片屿 ReelIsle」，默认安装到 `%LOCALAPPDATA%\Programs\ReelIsle`，与旧 Jvedio 安装并存、不原地覆盖旧目录或卸载项。
+- 新 git 仓库目标 `https://github.com/muzlin00-sketch/ReelIsle`；Release `v2026.12.0` 对应 `ReelIsle-2026.12-portable-win-x64.zip` 与 `ReelIsle-2026.12-setup-win-x64.exe`。旧 `Jvedio` `v5.4.0` 附件和历史条目保留。
+
+### 旧数据迁移与回滚
+
+- 首次启动由 `LegacyDataImporter` 从旧 Jvedio 安装**只读**读取数据：先把数据库（含 WAL/SHM/journal）、配置、图片等复制到新目录内 staging，逐文件校验 SHA-256/长度并对 SQLite 做 `PRAGMA integrity_check`；全部通过后才用完整目录切换提交，提交后再校验完成标记、数据库哈希与图片总量。可写路径（`PicPathJson.Absolute`、`NFOSavePath`）首次启动即映射并物化到新版安装根，不再沿用旧可写路径；外部 `FFmpeg`/`VideoPlayer` 与未知自定义路径仅在映射目标存在时改写，否则保留只读旧绝对路径。
+- **旧安装保持只读原样**，作为独立回滚点，不自动另建备份，也不在新版运行后反向同步。旧进程仍在运行、旧库损坏/完整性校验失败或目标空间不足时，以**退出码 2** 阻断启动：不创建新版数据库、不改旧目录；失败副本留在隔离位置/恢复提交前目录，排除问题后下次启动可重试。没有旧安装时正常以新库启动。迁移回归覆盖成功/重复启动、无旧版、目标目录已存在、提交前后故障恢复、WAL/SHM/journal、并发启动互斥与各阻断场景。
+- 手动跳过自动导入：启动前设置 `ReelIsle_LEGACY_IMPORT=0`（`false`/`off` 同样）；`ReelIsle_LEGACY_INSTALL_ROOT`、空间/故障注入等测试排障覆盖只在显式指定 fixture 时生效，生产默认使用安全发现与空间检测。新版使用自己的安装目录、AppId 和单实例名 `ReelIsle`。
+
+### 兼容与保留
+
+- **数据契约**：数据库 schema、`ConfigName`、分隔符与外部媒体路径不改；旧安装数据与数据库沿用，不因品牌改名重建库。
+- **鉴权/前端状态**：HMAC 旧签名域保留，已有登录 token 继续有效。服务端同时接受 Cookie 新名 `reelisle_token` 与旧名 `jvedio_token`（新优先）；内置前端登录实际拿 JSON token 写 `localStorage` 并以 `Authorization: Bearer` 请求，不自动 `Set-Cookie`。移动端新键 `reelisle_token`、`reelisle.progress.v1`、`reelisle_quality_pref_v1`、`reelisle.searchHistory.v1`、session `reelisle.listState`，兼容双读旧 `jvedio*` 键并回写新键；Bearer/新 Cookie/旧 Cookie 三路分别验证。
+- **环境变量**：读取时新 `ReelIsle_HLS_*` / `ReelIsle_FASTSTART_*` **非空优先**；未设置或空串才回退旧 `Jvedio_HLS_*` / `Jvedio_FASTSTART_*`。新名非空但非法/0/越界时沿用各变量默认值与范围约束，不回退旧名。单实例名改为 `ReelIsle`；AV1/HLS/faststart/等待提示/播放器与投屏能力承接 5.4。
+- **更新与公告**：旧 hitchao 自动更新/公告源已停用，应用不创建 `SuperUpgrader`、不请求旧更新 feed 或公告源，公告控件隐藏且不展示旧缓存；「检查更新」只提示手动前往[本项目 Releases](https://github.com/muzlin00-sketch/ReelIsle/releases)查看。插件列表、服务端 jar、Wiki/帮助与主题等上游历史资源链接保留，另行标注不属发布渠道。
+- **插件与上游归属**：四个自带番号插件原始 DLL 不改名继续加载；`CommonNet.Crawler.ICrawler` / `Jvedio.CommonNet.Crawler.AbstractCrawler`、`SuperUtils.dll`、`SuperControls.Style.dll` 原契约名保留。LICENSE、NOTICE、上游 Wiki/插件示例与历史审计保留原作者、GPL 与旧名，不把上游归属改成新品牌。
+
+### 最终构建与验证（2026-12-27 02:29 最终冻结）
+
+- **构建产物**：Debug、Release、repack、installer 全部 exit 0（含 `ReelIsle.Test` 构建）。最终 PE/程序集版本 `2026.12.0.0`、显示版本 `2026.12`、`RELEASE_DATE=2026-12-27`；`ReelIsle.Core` 信息版本带基线 `ce70c52`；`SuperUtils.dll` 保持 `1.2.0.0`。Release `ReelIsle.exe` 3,389,952 B SHA-256 `21198fcce77358a82fb87a181ba06086e1a10099522c3c76d14edb8f2073a615`；Release `ReelIsle.Core.dll` 42,496 B SHA-256 `7ec6ec6d396fe8f78e5ceb5d9c9900f5db52a47f950eec50f585a394bef20f73`；`SuperUtils.dll` 43,008 B SHA-256 `9142f2e32b7969dde6992cf1c3f813fd6d4659b1034469f79335ee453eab85d1`。
+- **发布文件**：便携版 `ReelIsle-2026.12-portable-win-x64.zip` 11,628,420 B SHA-256 `17d1b7de81198ef3cb2e7c3981ad78f5531135bf0867a0a20c4d85373c2d3687`（72 entries、CRC 全过、无旧名/PDB/XML/运行 data/cache，只含 `Data/theme.json`；包内 exe/core/SuperUtils 与 Release 一致，包内 `Web/index.html` 1,071,482 B SHA-256 `abb48d08cecfcc2a83ac85d4a75a99e529c68e3beeb0986a3d2c67af9d9ecdac`，Notices 2,838 B SHA-256 `a8011ff83659157a950684b2c235067612ec7d28cf91b8cc7cca192e4e3c47b9`；四原始 crawler DLL、CommonNet、SuperControls.Style、HtmlAgilityPack 哈希与基线一致）。侧车 `.zip.sha256` 105 B SHA-256 `4bf5179ac097f8db074e27c6d0a0b61690723bac93d205ea76abda1612ac00b0`，内容匹配 zip。安装版 `ReelIsle-2026.12-setup-win-x64.exe` 10,080,247 B SHA-256 `d0120e242f45893b9e6ca3b227985d89be18fca897159779f98f51c2a399fd85`，Inno Setup 6.7.3 编译成功，PE `2026.12.0.0`。
+- **启动/鉴权/插件**：最终新 exe 隔离 fresh 启动标题「欢迎使用ReelIsle」、日志版本 `2026.12.0.0`/display `2026.12`/date `2026-12-27`、根 title「片屿 · ReelIsle」；`/api/health` ok 且 disk/embedded 同为 1,071,482 B consistent、stale=false；Bearer、新 `reelisle_token` Cookie、旧 `jvedio_token` Cookie、旧 HMAC 域独立 token 均 200、错 token 401（`AUTH-COMPAT OK`）；环境变量校验 16 PASS（`ENV-COMPAT OK`）；四个原始 crawler DLL 实际加载/实例化成功（`PLUGIN-PROBE OK`，未真实联网刮削）。
+- **迁移回归**：**23 个 case 函数（22 个真实 exe 场景 + 1 个源码持久化守卫）、446 项断言连续两次 446/446**。新增/覆盖：可写路径物化与映射（首次目标 pic 不存在时 `PicPathJson.Absolute`、`NFOSavePath` 映射新根，不再保留旧可写路径；外部 FFmpeg/VideoPlayer/未知自定义路径仅映射目标存在时改写，否则保留只读旧路径）；真实 `App.Init`/`ConfigManager.Init`/`Mapper.Init` + `Video.GetScreenShot/GetBig/GetSmall/GetGif/GetExtraImage` 写图探针 `PIC-WRITE-PROBE OK`（5 payload 全写新根，旧树 hash/尺寸/目录不变）；markers/journal 记录 DB 哈希/大小、图片数量/字节、KeyFiles/插件哈希；`WriteDurableAtomic` temp+`Flush(true)`+原子替换+目录 `FlushFileBuffers`，复制校验后 `Flush(true)`，提交/恢复共用 `TryVerifyCommittedTarget`；after-move 后篡改 DB/marker stamp/删图片/残留 wal/隔离失败不能 finalize，隔离失败 Blocked exit2/journal 保留/无 manifest，解除后重导成功。覆盖另有目标目录空/残留、WAL-only 源只读、pending journal/无效完成标记、切目录前/恢复失败 exit2、并发仅一次导入、旧进程/损坏库/空间不足 exit2 且旧树不变不建新库、test override 仅 fixture 生效。边界：测试是非真实硬件断电（进程硬杀+落盘副本篡改注入），目录刷盘 best-effort；旧 `backup/`、`olddata/`、`log/` 不迁移；大库同步复制无进度条。
+- **更新/公告与 UI**：最终上游更新/公告停用守卫 **35/35（17 条源码守卫 + 18 条运行/日志验证）**，无 `SuperUpgrader`、无旧 feed/notice 请求、隐藏旧公告缓存、无 60 秒自动检查。UI 回归 **238/238 连续两次**（原 213 +25 项品牌/存储/真实迁移；S1–S25），内联 hls.js 624,826 字符原哈希 `b711b139b45a3352c571f8db1f47cc5ecc0522fbbf31dc4aa2a1dc2dc6229a58` 不变；这两次 UI 运行在最终 Web 页面（`index.html` 1,071,482 B SHA-256 `abb48d08cecfcc2a83ac85d4a75a99e529c68e3beeb0986a3d2c67af9d9ecdac`，与最终 zip 相同）上，**早于最终 02:18 Release exe**，未声称最终新 exe 重跑整套 238；最终新 exe 仅完成 fresh/health/version/date、鉴权、插件、env 与迁移探针。**实际交互安装/卸载受当前环境/SmartScreen 限制仍未验证，不宣称已实装；未真实联网刮削。** 完整记录见[部署当前快照](项目文档/部署.md)。
 
 ## 5.4.0（2026-12-26 更新发布）
 

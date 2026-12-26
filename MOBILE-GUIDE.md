@@ -1,4 +1,4 @@
-# 手机网页版使用说明
+# 手机网页版使用说明（片屿 ReelIsle）
 
 升级版自带一个局域网网页服务，手机/平板连同一个 WiFi 就能看片库。
 不需要装 App，不需要选安卓还是鸿蒙，浏览器打开即可。
@@ -9,7 +9,7 @@
 
 ### 1. 电脑上启动
 
-正常打开 Jvedio（升级版）。服务会随程序自动启动，监听 **5200** 端口。
+正常打开片屿 ReelIsle（安装版从开始菜单「片屿 ReelIsle」启动）。服务会随程序自动启动，监听 **5200** 端口。
 
 ### 2. 查电脑的局域网 IP
 
@@ -38,7 +38,7 @@ http://192.168.x.x:5200
 用管理员身份打开 PowerShell，执行一次即可（只需一次）：
 
 ```powershell
-New-NetFirewallRule -DisplayName 'Jvedio LAN Server' -Direction Inbound -Protocol TCP -LocalPort 5200 -Action Allow -Profile Private
+New-NetFirewallRule -DisplayName 'ReelIsle LAN Server' -Direction Inbound -Protocol TCP -LocalPort 5200 -Action Allow -Profile Private
 ```
 
 其它排查顺序：
@@ -171,5 +171,4 @@ New-NetFirewallRule -DisplayName 'Jvedio LAN Server' -Direction Inbound -Protoco
 
 ### 自定义外观
 
-网页配色与桌面版共用一套莫兰迪色值。想改颜色需要改
-`Resources\Web\index.html` 顶部的 CSS 变量（`--accent`、`--bg-base` 等）。
+移动网页配色在 `Resources\Web\index.html` 顶部的 CSS 变量（`--accent`、`--bg-base` 等）；桌面端自定义主题见 [THEME-GUIDE.md](THEME-GUIDE.md)。片屿 / ReelIsle 品牌资产与当前发布样式以仓库内资源和打包构建为准。

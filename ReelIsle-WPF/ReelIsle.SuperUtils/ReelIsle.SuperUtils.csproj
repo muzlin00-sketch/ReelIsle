@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+  <PropertyGroup>
+    <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
+    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+    <ProjectGuid>{A1B2C3D4-1111-4E5F-9A8B-000000000001}</ProjectGuid>
+    <OutputType>Library</OutputType>
+    <RootNamespace>SuperUtils</RootNamespace>
+    <AssemblyName>SuperUtils</AssemblyName>
+    <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
+    <FileAlignment>512</FileAlignment>
+    <LangVersion>7.3</LangVersion>
+    <Deterministic>true</Deterministic>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <FileVersion>1.2.0.0</FileVersion>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+    <DebugType>none</DebugType>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Xml" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Net.Http" />
+    <Reference Include="System.Xaml" />
+    <Reference Include="PresentationCore" />
+    <Reference Include="PresentationFramework" />
+    <Reference Include="WindowsBase" />
+    <!--
+      必须引用主项目实际分发的那个 Newtonsoft（Reference\Newtonsoft.Json.dll，11.0.0.0）。
+      早先这里指向 NuGet 的 12.0.3，编出来的 SuperUtils.dll 引用 12.0.0.0，
+      而运行时加载的是 11.0.0.0，又没有 bindingRedirect —— 结果任何走
+      SuperUtils.Common.JsonUtils 的调用（例如插件 main.json 解析）都会抛
+      "找到的程序集清单定义与程序集引用不匹配"，启动日志里看起来像插件解析失败。
+    -->
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>..\ReelIsle\Reference\Newtonsoft.Json.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="Shim.cs" />
+    <!-- 版本号只能靠程序集特性写死（旧式 csproj 的 <AssemblyVersion> 不生效） -->
+    <Compile Include="Properties\AssemblyInfo.cs" />
+  </ItemGroup>
+  <!-- 系统自带的 C# 编译器是 5.0，编不了 LangVersion 7.3；改用 NuGet 提供的 Roslyn -->
+  <PropertyGroup>
+    <CscToolPath Condition="Exists('$(MSBuildThisFileDirectory)..\packages\Microsoft.Net.Compilers.Toolset.4.8.0\tasks\net472\csc.exe')">$(MSBuildThisFileDirectory)..\packages\Microsoft.Net.Compilers.Toolset.4.8.0\tasks\net472</CscToolPath>
+    <CscToolExe>csc.exe</CscToolExe>
+  </PropertyGroup>
+  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+</Project>

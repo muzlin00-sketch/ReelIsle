@@ -1,5 +1,7 @@
 # Jvedio 界面改造方案
 
+> 历史界面方案原文，保留旧品牌名；2026-12-27 起现用品牌为片屿 / ReelIsle，当前规范见 [设计规范](项目文档/设计规范.md) 与 [THEME-GUIDE](THEME-GUIDE.md)。
+
 > 基于 `ui-ux-pro-max` / `polished-ui` / `ux-anti-slop` 三个技能的分析产出。
 > 分析对象：当前开发版实际界面（截图见 `_devrun/_ui2.png`）。
 

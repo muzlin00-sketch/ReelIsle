@@ -7,14 +7,14 @@ body:
     attributes:
       value: |
         提交前请先搜索已有 issue，避免重复。
-        安全问题请走 [SECURITY.md](https://github.com/muzlin00-sketch/Jvedio-open/blob/main/SECURITY.md)，不要在这里贴细节。
+        安全问题请走 [SECURITY.md](https://github.com/muzlin00-sketch/ReelIsle/blob/main/SECURITY.md)，不要在这里贴细节。
 
   - type: input
     id: version
     attributes:
       label: 版本
-      description: 右键 `Jvedio.exe` → 属性 → 详细信息里的文件版本
-      placeholder: 例如 5.4.0.0
+      description: 右键 `ReelIsle.exe` → 属性 → 详细信息里的文件版本
+      placeholder: 例如 2026.12.0.0
     validations:
       required: true
 

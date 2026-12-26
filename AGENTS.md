@@ -1,6 +1,6 @@
-# Jvedio · 项目约定
+# 片屿 ReelIsle · 项目约定
 
-Jvedio 维护版：WPF（.NET Framework 4.7.2）桌面端 + 内嵌自建 HTTP 服务 + 移动端网页。
+片屿 / ReelIsle：WPF（.NET Framework 4.7.2）桌面端 + 内嵌自建 HTTP 服务 + 移动端网页（上游 Jvedio 维护分支的现用品牌）。
 改动前按任务选读对应文档，不要通读全部。
 
 ## 必读文档（按任务）
@@ -25,17 +25,17 @@ Jvedio 维护版：WPF（.NET Framework 4.7.2）桌面端 + 内嵌自建 HTTP �
 ## 常用命令
 
 ```powershell
-# 1. 改过 Jvedio.Core 内文件（HttpProtocol.cs 等）必须先编 Core
-cd Jvedio-WPF\Jvedio.Core ; dotnet build -c Debug
+# 1. 改过 ReelIsle.Core 内文件（HttpProtocol.cs 等）必须先编 Core
+cd ReelIsle-WPF\ReelIsle.Core ; dotnet build -c Debug
 
 # 2. 再编主程序
 C:\Windows\Microsoft.NET\Framework\v4.0.30319\MSBuild.exe `
-  Jvedio-WPF\Jvedio\Jvedio.csproj /t:Build /p:Configuration=Debug /v:m /nologo
+  ReelIsle-WPF\ReelIsle\ReelIsle.csproj /t:Build /p:Configuration=Debug /v:m /nologo
 ```
 
 ## 环境
 
-- 构建产物：`Jvedio-WPF\Jvedio\bin\<Configuration>\`（`Jvedio.exe` 所在目录）。
+- 构建产物：`ReelIsle-WPF\ReelIsle\bin\<Configuration>\`（`ReelIsle.exe` 所在目录）。
 - 运行数据：程序目录下的 `data\<用户名>\`（数据库、封面、日志），**不进仓库**。
 - 需要长期试跑时，建议单独建一个运行目录（如 `<dev-run-dir>`），与日常使用的目录分开，端口、数据互不影响。
 
@@ -43,8 +43,8 @@ C:\Windows\Microsoft.NET\Framework\v4.0.30319\MSBuild.exe `
 
 细节与判据见 [踩坑约定](项目文档/踩坑约定.md)，这里只列违反后果不可接受的那几条：
 
-- **安装版在开发版验证通过前不动**。两个版本端口、数据目录独立，互不影响。
-- **改 `HttpProtocol.cs` 等 Core 文件后必须先编 `Jvedio.Core`**，否则主程序引用的仍是旧 DLL，表现为"改了代码但行为不变"。
+- **安装版在开发版验证通过前不动**。开发/安装/旧版端口与数据目录独立，不原地覆盖旧版安装目录。
+- **改 `HttpProtocol.cs` 等 Core 文件后必须先编 `ReelIsle.Core`**，否则主程序引用的仍是旧 DLL，表现为"改了代码但行为不变"。
 - **投屏流地址必须用与设备同网段的本机 IP**，不能用自动选出的地址（可能落到 VPN 网卡）。
 - 前端改动必须在移动视口或真机上验证点击、手势与滚动，不能只看 DOM 结构。
 - 不把口令、密钥、个人绝对路径写进文档或提交。

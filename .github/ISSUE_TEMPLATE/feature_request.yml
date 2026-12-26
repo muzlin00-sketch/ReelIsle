@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        提之前可以先看一眼 [MAINTAINING.md](https://github.com/muzlin00-sketch/Jvedio-open/blob/main/MAINTAINING.md)，
+        提之前可以先看一眼 [MAINTAINING.md](https://github.com/muzlin00-sketch/ReelIsle/blob/main/MAINTAINING.md)，
         里面记录了不少"看起来该做、实际权衡后没做"的决定。
 
   - type: textarea

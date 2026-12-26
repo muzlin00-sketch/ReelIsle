@@ -9,7 +9,7 @@
 
 请附上：
 
-- 影响版本（`Jvedio.exe` 属性里的版本号，或 commit hash）
+- 影响版本（`ReelIsle.exe` 属性里的版本号，或 commit hash）
 - 复现步骤与最小配置
 - 影响范围（本机 / 局域网 / 需要登录口令才能触达）
 

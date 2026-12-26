@@ -1,6 +1,6 @@
-# Jvedio 维护版构建说明
+# 片屿 ReelIsle 构建说明
 
-本项目是 [hitchao/Jvedio](https://github.com/hitchao/Jvedio) 的维护分支。
+本项目是 [hitchao/Jvedio](https://github.com/hitchao/Jvedio) 维护分支的现用品牌：片屿 / ReelIsle。
 上游已于 **2026-04-14 归档为只读**，最后代码提交为 2023-12-18，最后发布版本 5.4（2023-09-29）。
 
 > **本文定位（2026-11-01 起）**：只讲**构建环境**——需要什么、怎么打通、目录长什么样、哪些区域别碰。
@@ -26,7 +26,7 @@ pwsh -NoProfile -File .\build.ps1 -Clean
 pwsh -NoProfile -File .\build.ps1 -Configuration Release
 ```
 
-构建成功后产物位于 `Jvedio-WPF\Jvedio\bin\Debug\Jvedio.exe`。
+构建成功后产物位于 `ReelIsle-WPF\ReelIsle\bin\Debug\ReelIsle.exe`。
 
 ## 环境要求
 
@@ -39,7 +39,7 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 | C# 编译器 | NuGet `Microsoft.Net.Compilers.Toolset 4.8.0` | 系统自带只有 C# 5.0，无法编译 `$""` 插值与 `using static` |
 | net472 参考程序集 | NuGet `Microsoft.NETFramework.ReferenceAssemblies.net472 1.0.3` | 本机无 VS，缺 Targeting Pack |
 
-两个 NuGet 工具包由 `build.ps1` 自动安装，并在 `Jvedio.csproj` 中通过 `CscToolPath` 与 `TargetFrameworkRootPath` 接入。
+两个 NuGet 工具包由 `build.ps1` 自动安装，并在 `ReelIsle.csproj` 中通过 `CscToolPath` 与 `TargetFrameworkRootPath` 接入。
 
 > 如果以后安装了 Visual Studio 2022（含 .NET Framework 4.7.2 SDK 与目标包），上述两处 override 会被条件判断自动跳过，不影响原生 VS 构建。
 
@@ -47,7 +47,7 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 
 上游仓库 clone 下来**无法直接编译**，本副本修复了以下 5 处：
 
-1. **`Lib\` 目录不存在** —— `Jvedio.csproj` 中 `MediaInfoNET.dll`、`PInvoke.dll`、`QueryEngine.dll`、`UsnOperation.dll` 四个引用的 `HintPath` 写作 `Lib\...`，但这 4 个文件实际都在 `Reference\` 下。已改为 `Reference\...`。
+1. **`Lib\` 目录不存在** —— `ReelIsle.csproj` 中 `MediaInfoNET.dll`、`PInvoke.dll`、`QueryEngine.dll`、`UsnOperation.dll` 四个引用的 `HintPath` 写作 `Lib\...`，但这 4 个文件实际都在 `Reference\` 下。已改为 `Reference\...`。
 2. **PreBuildEvent 硬编码作者本机路径** —— 原内容包含 `XCOPY "<作者目录>\SuperStudio\Newtonsoft.Json\..."`、`<作者目录>\SuperStudio\SuperUtils\...`、`<作者目录>\SuperStudio\SuperControls\...`。这些目录只存在于原作者机器上，XCOPY 失败导致构建中断。已删除，因为 `Reference\` 中已提供对应 DLL。
 3. **`CommonNet.dll` 引用指向已删除的仓库** —— 原为 `..\..\..\Jvedio-Crawler\Common\bin\Debug\CommonNet.dll`，而 `hitchao/Jvedio-Crawler` 仓库已 404。已改为 `Reference\CommonNet.dll`（该文件在仓库中有提交）。
 4. **`mkdir` 非幂等导致 PostBuildEvent 失败** —— 目录已存在时 `mkdir` 返回非零退出码，中断构建。已改为 `if not exist ... mkdir ...`。
@@ -62,28 +62,29 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 ## 目录说明
 
 ```
-Jvedio-open/
+ReelIsle/
 ├─ build.ps1                  # 一键构建（SuperUtils → Core → 主程序）
+├─ _stage_release/            # 打包暂存（脚本重建，git 忽略）
 ├─ scripts/
-│  ├─ repack-release.ps1      # 用构建产物重打便携版 zip
+│  ├─ repack-release.ps1      # 从构建产物按白名单干净装配便携版 zip
 │  ├─ build-installer.ps1     # 由便携版 zip 生成安装版 exe
-│  └─ ...                     # 检查、部署、安装包等脚本
+│  └─ ...                     # check-startup / deploy-install / installer/ReelIsle.iss
 ├─ _buildtools/               # nuget.exe 与各类缓存（可删除，脚本会重建，git 忽略）
 ├─ plugins/crawlers/          # 自带的四个番号插件（上游二进制，原样分发）
-├─ Jvedio-WPF/                # 唯一在维护的子项目
-│  ├─ Jvedio/                 # 主程序：WPF 界面、业务与内嵌资源
-│  ├─ Jvedio.Core/            # 跨平台核心库（netstandard2.0，dotnet build）
-│  ├─ Jvedio.SuperUtils/      # 自建 SuperUtils.dll 源码
-│  ├─ Jvedio.Test/            # MSTest 测试（含 Appium UI 测试，依赖较重）
+├─ ReelIsle-WPF/                # 唯一在维护的子项目
+│  ├─ ReelIsle/                 # 主程序：WPF 界面、业务与内嵌资源
+│  ├─ ReelIsle.Core/            # 跨平台核心库（netstandard2.0，dotnet build）
+│  ├─ ReelIsle.SuperUtils/      # 自建 SuperUtils.dll 源码
+│  ├─ ReelIsle.Test/            # MSTest 测试（含 Appium UI 测试，依赖较重）
 │  ├─ Document/               # 开发者文档、插件开发文档、Wiki 快照
 │  └─ packages/               # NuGet 还原产物（git 忽略）
 ├─ 项目文档/                  # 总览、踩坑、设计规范、部署、模块与维护文档
 ├─ docs/images/               # README 用截图
-└─ release/                   # 当前已发布的便携版 zip 与安装版 exe
+└─ release/                   # ReelIsle 2026.12.0 便携版 zip、.zip.sha256 侧车与安装版 exe
 ```
 
-> `release/Jvedio-5.4-portable-win-x64.zip` 由 `scripts/repack-release.ps1` 从当前 `bin\Release` 重新打包，`Jvedio-5.4-setup-win-x64.exe` 由 `scripts/build-installer.ps1` 以该 zip 为输入构建；当前两文件即已发布的 Release v5.4.0 同名附件。
-> 以后重打/重编译时，需提交并推送 `release/` 两文件、替换 GitHub Release v5.4.0 的同名附件（不另升 tag），并把 zip/setup 大小、SHA-256、包内关键哈希及验收记录更新到[项目文档/部署.md](项目文档/部署.md)的部署/发布快照。
+> `release/ReelIsle-2026.12-portable-win-x64.zip` 由 `scripts/repack-release.ps1` 从当前 `ReelIsle-WPF\ReelIsle\bin\Release` 按白名单干净装配；`ReelIsle-2026.12-setup-win-x64.exe` 由 `scripts/build-installer.ps1` 以该 zip 为输入、用 `scripts/installer/ReelIsle.iss`（新 AppId）构建。
+> 最终冻结（2026-12-27 02:29；Release exe 02:18:32 构建，zip 02:29 重打，setup 02:29 重建）：Debug/Release/repack/安装器均 exit 0，PE/程序集 `2026.12.0.0`、显示版本 `2026.12`、`RELEASE_DATE=2026-12-27`。`release/` 交付三个附件：便携版 zip（11,628,420 B，SHA-256 `17d1b7de81198ef3cb2e7c3981ad78f5531135bf0867a0a20c4d85373c2d3687`）、同内容校验侧车 `.zip.sha256`（105 B，SHA-256 `4bf5179ac097f8db074e27c6d0a0b61690723bac93d205ea76abda1612ac00b0`）、安装版 setup（10,080,247 B，SHA-256 `d0120e242f45893b9e6ca3b227985d89be18fca897159779f98f51c2a399fd85`，Inno Setup 6.7.3 编译成功，实际交互安装/卸载未验证）。发布时提交并推送 `release/` 三个附件作为 GitHub Release `v2026.12.0`（旧 Jvedio v5.4.0 保留历史）；完整构建/包内哈希、迁移 **23 case 函数/446 断言连续两次 446/446**、UI 238/238（运行在最终 Web hash `abb48d08…`，早于最终 02:18 exe）、更新公告守卫 35/35（17 源码+18 运行/日志）及边界见[项目文档/部署.md](项目文档/部署.md)的当前快照。
 
 ## 维护边界建议
 

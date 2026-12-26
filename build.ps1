@@ -1,18 +1,19 @@
 <#
 .SYNOPSIS
-    一键构建 Jvedio（.NET Framework 4.7.2 / WPF）。
+    一键构建 ReelIsle（.NET Framework 4.7.2 / WPF）。
 
 .DESCRIPTION
     本项目不提交 bin/obj/packages，依赖全部由 NuGet 还原：
 
       - Microsoft.NETFramework.ReferenceAssemblies.net472 -> net472 参考程序集
       - Microsoft.Net.Compilers.Toolset                   -> Roslyn C# 编译器
-      - Jvedio-WPF/Jvedio/packages.config                 -> 主项目依赖
+      - ReelIsle-WPF/ReelIsle/packages.config                 -> 主项目依赖
 
     构建顺序（不能颠倒）：
-      1. Jvedio.SuperUtils  —— 自建 SuperUtils.dll（闭源库的源码替代）
-      2. Jvedio.Core        —— netstandard2.0 核心库，SDK 风格项目，需要 dotnet CLI
-      3. Jvedio             —— 主程序，通过 HintPath 引用上面两者的产物
+      1. ReelIsle.SuperUtils  —— 自建 SuperUtils.dll（闭源库的源码替代）
+      2. ReelIsle.Core        —— netstandard2.0 核心库，SDK 风格项目，需要 dotnet CLI
+      3. ReelIsle             —— 主程序，通过 HintPath 引用上面两者的产物
+      4. ReelIsle.Test        —— 单元/UI 测试工程（ProjectReference 主项目，校验自有命名空间/引用可编译）
 
 .PARAMETER Configuration
     Debug（默认）或 Release。
@@ -35,11 +36,12 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $repoRoot = $PSScriptRoot
-$sln = Join-Path $repoRoot 'Jvedio-WPF\Jvedio.sln'
-$superUtilsProj = Join-Path $repoRoot 'Jvedio-WPF\Jvedio.SuperUtils\Jvedio.SuperUtils.csproj'
-$coreProj = Join-Path $repoRoot 'Jvedio-WPF\Jvedio.Core\Jvedio.Core.csproj'
-$proj = Join-Path $repoRoot 'Jvedio-WPF\Jvedio\Jvedio.csproj'
-$packagesDir = Join-Path $repoRoot 'Jvedio-WPF\packages'
+$sln = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle.sln'
+$superUtilsProj = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle.SuperUtils\ReelIsle.SuperUtils.csproj'
+$coreProj = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle.Core\ReelIsle.Core.csproj'
+$proj = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle\ReelIsle.csproj'
+$testProj = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle.Test\ReelIsle.Test.csproj'
+$packagesDir = Join-Path $repoRoot 'ReelIsle-WPF\packages'
 $toolsDir = Join-Path $repoRoot '_buildtools'
 $nuget = Join-Path $toolsDir 'nuget.exe'
 
@@ -64,26 +66,29 @@ $msbuild = $msbuildCandidates | Where-Object { Test-Path -LiteralPath $_ } | Sel
 if (-not $msbuild) {
     throw '未找到 .NET Framework MSBuild（v4.0.30319）。请安装 .NET Framework 4.x 开发工具。'
 }
-Write-Host "[1/6] MSBuild: $msbuild"
+Write-Host "[1/7] MSBuild: $msbuild"
 
 # 2. 准备 nuget.exe
 if (-not (Test-Path -LiteralPath $nuget)) {
-    Write-Host '[2/6] 下载 nuget.exe ...'
+    Write-Host '[2/7] 下载 nuget.exe ...'
     New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
     Invoke-WebRequest -Uri 'https://dist.nuget.org/win-x86-commandline/latest/nuget.exe' -OutFile $nuget -UseBasicParsing
 } else {
-    Write-Host '[2/6] nuget.exe 已存在'
+    Write-Host '[2/7] nuget.exe 已存在'
 }
 
 # 3. 还原依赖 + 补齐构建工具包
-#    只还原 packages.config 风格的 Jvedio.csproj；Core（SDK 风格 / PackageReference）的依赖由 dotnet build 自己还原。
+#    还原 packages.config 风格的主项目与测试项目（后者有 MSTest/Moq/Selenium 等依赖）；
+#    Core（SDK 风格 / PackageReference）的依赖由 dotnet build 自己还原。
 #    nuget.exe 会先用 MSBuild 探测项目类型，探测失败时打一条 MSB4066（随后它自己会说明"仅还原 packages.config"），
 #    这条不是构建错误，这里过滤掉，避免新人误以为构建失败。
-Write-Host '[3/6] 还原 NuGet 包 ...'
-$restoreOutput = & $nuget restore $proj -PackagesDirectory $packagesDir -NonInteractive 2>&1
-$restoreExit = $LASTEXITCODE
-$restoreOutput | Where-Object { $_ -notmatch 'MSB4066' } | ForEach-Object { Write-Host "      $_" }
-if ($restoreExit -ne 0) { throw "nuget restore 失败（exit $restoreExit）" }
+Write-Host '[3/7] 还原 NuGet 包 ...'
+foreach ($restoreProj in @($proj, $testProj)) {
+    $restoreOutput = & $nuget restore $restoreProj -PackagesDirectory $packagesDir -NonInteractive 2>&1
+    $restoreExit = $LASTEXITCODE
+    $restoreOutput | Where-Object { $_ -notmatch 'MSB4066' } | ForEach-Object { Write-Host "      $_" }
+    if ($restoreExit -ne 0) { throw "nuget restore 失败（exit $restoreExit）：$restoreProj" }
+}
 
 $extraPackages = @(
     @{ Id = 'Microsoft.NETFramework.ReferenceAssemblies.net472'; Version = '1.0.3' },
@@ -98,40 +103,49 @@ foreach ($pkg in $extraPackages) {
     }
 }
 
-# 4. 构建 Jvedio.SuperUtils（自建 SuperUtils.dll）
+# 4. 构建 ReelIsle.SuperUtils（自建 SuperUtils.dll）
 if (Test-Path -LiteralPath $superUtilsProj) {
-    Write-Host "[4/6] 构建 Jvedio.SuperUtils ($Configuration) ..."
+    Write-Host "[4/7] 构建 ReelIsle.SuperUtils ($Configuration) ..."
     & $msbuild $superUtilsProj /t:Build /p:Configuration=$Configuration /v:m /nologo
-    if ($LASTEXITCODE -ne 0) { throw "Jvedio.SuperUtils 构建失败（exit $LASTEXITCODE）" }
+    if ($LASTEXITCODE -ne 0) { throw "ReelIsle.SuperUtils 构建失败（exit $LASTEXITCODE）" }
 } else {
-    throw "找不到 Jvedio.SuperUtils 项目：$superUtilsProj"
+    throw "找不到 ReelIsle.SuperUtils 项目：$superUtilsProj"
 }
 
-# 5. 构建 Jvedio.Core（netstandard2.0，SDK 风格，需要 dotnet CLI）
+# 5. 构建 ReelIsle.Core（netstandard2.0，SDK 风格，需要 dotnet CLI）
 if (Test-Path -LiteralPath $coreProj) {
     $dotnetExe = Get-Command dotnet -ErrorAction SilentlyContinue
     if (-not $dotnetExe) {
-        throw '构建 Jvedio.Core 需要 dotnet CLI（netstandard2.0 SDK 风格项目），未找到 dotnet。'
+        throw '构建 ReelIsle.Core 需要 dotnet CLI（netstandard2.0 SDK 风格项目），未找到 dotnet。'
     }
-    Write-Host "[5/6] 构建 Jvedio.Core ($Configuration) ..."
+    Write-Host "[5/7] 构建 ReelIsle.Core ($Configuration) ..."
     & dotnet build $coreProj -c $Configuration --nologo -v:m
-    if ($LASTEXITCODE -ne 0) { throw "Jvedio.Core 构建失败（exit $LASTEXITCODE）" }
+    if ($LASTEXITCODE -ne 0) { throw "ReelIsle.Core 构建失败（exit $LASTEXITCODE）" }
 } else {
-    Write-Host '[5/6] 跳过 Jvedio.Core（项目不存在）'
+    Write-Host '[5/7] 跳过 ReelIsle.Core（项目不存在）'
 }
 
 # 6. 构建主项目
 $target = if ($Clean) { 'Rebuild' } else { 'Build' }
-Write-Host "[6/6] 构建主项目 ($Configuration, $target) ..."
+Write-Host "[6/7] 构建主项目 ($Configuration, $target) ..."
 & $msbuild $proj /t:$target /p:Configuration=$Configuration /v:m /nologo
 if ($LASTEXITCODE -ne 0) { throw "构建失败（exit $LASTEXITCODE）" }
 
-$output = Join-Path $repoRoot "Jvedio-WPF\Jvedio\bin\$Configuration"
-$exe = Join-Path $output 'Jvedio.exe'
+# 7. 构建 ReelIsle.Test（测试工程；同时验证对 ReelIsle 主程序与 SuperUtils shim 的引用闭合）
+if (Test-Path -LiteralPath $testProj) {
+    Write-Host "[7/7] 构建 ReelIsle.Test ($Configuration) ..."
+    & $msbuild $testProj /t:Build /p:Configuration=$Configuration /v:m /nologo
+    if ($LASTEXITCODE -ne 0) { throw "ReelIsle.Test 构建失败（exit $LASTEXITCODE）" }
+} else {
+    throw "找不到 ReelIsle.Test 项目：$testProj"
+}
+
+$output = Join-Path $repoRoot "ReelIsle-WPF\ReelIsle\bin\$Configuration"
+$exe = Join-Path $output 'ReelIsle.exe'
 if (Test-Path -LiteralPath $exe) {
     Write-Host ''
     Write-Host "构建成功: $exe" -ForegroundColor Green
     Write-Host "输出目录: $output"
 } else {
-    throw "构建未产生 Jvedio.exe：$exe"
+    throw "构建未产生 ReelIsle.exe：$exe"
 }

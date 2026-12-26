@@ -1,22 +1,23 @@
 # NOTICE
 
 本仓库包含来自多个来源的代码与二进制组件，各自的版权与许可证如下。
+本仓库现用品牌为片屿 / ReelIsle（2026-12-27 起）；以下上游项目、原作者、GPL 归属与第三方组件来源保持不变，历史名称原样保留。
 
 ## 上游项目
 
 - **Jvedio** — https://github.com/hitchao/Jvedio
   作者：hitchao 及贡献者
   许可证：GNU General Public License v3.0（见 [LICENSE](LICENSE)）
-  本仓库是其修改版，改动记录见 [MAINTAINING.md](MAINTAINING.md)。
+  本仓库是其修改版；当前变更见 [CHANGELOG.md](CHANGELOG.md)，历史改动见 [项目文档/维护/历史改动.md](项目文档/维护/历史改动.md)，构建环境见 [MAINTAINING.md](MAINTAINING.md)。
   按 GPL-3.0 要求，本仓库同样以 GPL-3.0 发布。
 
 ## 自建替代组件
 
-- **SuperUtils**（`Jvedio-WPF/Jvedio.SuperUtils/Shim.cs`）
+- **SuperUtils**（`ReelIsle-WPF/ReelIsle.SuperUtils/Shim.cs`）
   原先由闭源二进制 `SuperUtils.dll` 提供，现已按公开 API 面重新实现，
   以同名程序集输出，供主程序与插件绑定。源码在本仓库内，随本仓库以 GPL-3.0 发布。
 
-## 仓库内的第三方二进制（`Jvedio-WPF/Jvedio/Reference/`）
+## 仓库内的第三方二进制（`ReelIsle-WPF/ReelIsle/Reference/`）
 
 这些文件不是本仓库原创，保留各自许可证，仅作为构建/运行依赖分发：
 
@@ -43,7 +44,7 @@
   仓库只包含契约本身，不包含任何站点插件的实现。
 
 如果上游作者对这些二进制另有授权声明，以作者声明为准；届时会按声明替换或移除。
-除此之外，本仓库自研的 `SuperUtils.dll`（`Jvedio-WPF/Jvedio.SuperUtils/`）已完全以源码形式提供。
+除此之外，本仓库自研的 `SuperUtils.dll`（`ReelIsle-WPF/ReelIsle.SuperUtils/`）已完全以源码形式提供；程序集仍按原名 `SuperUtils.dll`、既有类型与 ABI 绑定。
 
 其余 NuGet 依赖（EntityFramework、MySql.Data、BouncyCastle、ExCSS、Fare、FontAwesome.WPF 等）
 在构建时由 NuGet 还原，不随仓库分发，许可证见各包页面。
@@ -62,5 +63,5 @@
 
 ## 文档与图片
 
-`Jvedio-WPF/Document/` 与 `项目文档/` 下的设计文档、截图由本项目与上游作者编写，
+`ReelIsle-WPF/Document/` 与 `项目文档/` 下的设计文档、截图由本项目与上游作者编写，
 随本仓库以 GPL-3.0 发布；引用的第三方商标、素材归各自所有者。
