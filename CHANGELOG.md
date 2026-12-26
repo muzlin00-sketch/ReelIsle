@@ -14,7 +14,7 @@
 - 产品名改为**片屿 / ReelIsle**；主程序与 Windows 进程为 `ReelIsle.exe`，核心库/项目为 `ReelIsle.Core`、`ReelIsle.SuperUtils`、`ReelIsle.Test`，源码路径为 `ReelIsle-WPF/`。程序集输出与插件 ABI 中必须保留的第三方/契约名不变（如 `SuperUtils.dll`、`SuperControls.Style.dll`、`CommonNet.dll`、四个插件原始 DLL、`Jvedio.CommonNet.Crawler.AbstractCrawler` 等）。
 - 新品牌资源为 `ReelIsle.ico`、`Resources/Picture/ReelIsle.png`、`logo.png`、`Title.png`，视觉方向为深海青 + 珊瑚橙；移动端同步更新页面标识/标题/提示与本地存储主键。
 - 安装器使用独立 AppId `{B4E7C9A2-3F61-4D8A-9C52-6E1F0D7A8B93}`，显示名「片屿 ReelIsle」，默认安装到 `%LOCALAPPDATA%\Programs\ReelIsle`，与旧 Jvedio 安装并存、不原地覆盖旧目录或卸载项。
-- 新 git 仓库目标 `https://github.com/muzlin00-sketch/ReelIsle`；Release `v2026.12.0` 对应 `ReelIsle-2026.12-portable-win-x64.zip` 与 `ReelIsle-2026.12-setup-win-x64.exe`。旧 `Jvedio` `v5.4.0` 附件和历史条目保留。
+- GitHub 仓库已改名公开为 `https://github.com/muzlin00-sketch/ReelIsle`；Release `v2026.12.0` 已发布（非 draft/pre-release、latest，标题「片屿 ReelIsle 2026.12.0 · 品牌首版」），对应 `ReelIsle-2026.12-portable-win-x64.zip`、`.zip.sha256` 侧车与 `ReelIsle-2026.12-setup-win-x64.exe`。旧 `Jvedio` `v5.4.0` 两附件原摘要不变保留历史，旧仓库/Release/附件 URL 实测 301 到新仓库对应 URL。
 
 ### 旧数据迁移与回滚
 
@@ -29,6 +29,13 @@
 - **环境变量**：读取时新 `ReelIsle_HLS_*` / `ReelIsle_FASTSTART_*` **非空优先**；未设置或空串才回退旧 `Jvedio_HLS_*` / `Jvedio_FASTSTART_*`。新名非空但非法/0/越界时沿用各变量默认值与范围约束，不回退旧名。单实例名改为 `ReelIsle`；AV1/HLS/faststart/等待提示/播放器与投屏能力承接 5.4。
 - **更新与公告**：旧 hitchao 自动更新/公告源已停用，应用不创建 `SuperUpgrader`、不请求旧更新 feed 或公告源，公告控件隐藏且不展示旧缓存；「检查更新」只提示手动前往[本项目 Releases](https://github.com/muzlin00-sketch/ReelIsle/releases)查看。插件列表、服务端 jar、Wiki/帮助与主题等上游历史资源链接保留，另行标注不属发布渠道。
 - **插件与上游归属**：四个自带番号插件原始 DLL 不改名继续加载；`CommonNet.Crawler.ICrawler` / `Jvedio.CommonNet.Crawler.AbstractCrawler`、`SuperUtils.dll`、`SuperControls.Style.dll` 原契约名保留。LICENSE、NOTICE、上游 Wiki/插件示例与历史审计保留原作者、GPL 与旧名，不把上游归属改成新品牌。
+
+### 上线发布与正式迁移（2026-12-27 已实测）
+
+- **GitHub 发布完成**：Release [`v2026.12.0`](https://github.com/muzlin00-sketch/ReelIsle/releases/tag/v2026.12.0) 已上线，Release commit/tag 对象 `e49b959f2d3b0f72c8a4656308c2bca590dd10be`；main push `e49b959` 的 [GitHub Actions `build`](https://github.com/muzlin00-sketch/ReelIsle/actions/runs/51991848799) 成功，其后仅文档同步 commit，未再改产物/tag。服务器返回三附件 SHA-256 与本地一致（zip `17d1b7de…d3687`、sidecar `4bf5179a…00b0`、setup `d0120e24…fd85`）；旧 `v5.4.0` 的 `Jvedio` 两附件摘要不变保留。
+- **正式实例迁移上线**：旧 `D:\app\Jvedio-5.4` 已切换到 `D:\app\ReelIsle`，唯一运行 `D:\app\ReelIsle\ReelIsle.exe`（SHA-256 `21198fcce77358a82fb87a181ba06086e1a10099522c3c76d14edb8f2073a615`，与 Release 一致）。迁移前先优雅关闭旧 Jvedio 进程并创建私有备份（不写路径）；旧目录原样保留作回滚点：旧 exe SHA-256 仍为 `d90a12dbbaeba48b896960ee119a57183da28cffcd3633d946901834651c369d`，旧库仍 `integrity_check=ok`，新版本未写旧安装。
+- **数据/缓存/运行实测**：启动前复制 SQLite 哈希与停稳后旧源相等；新实例首次启动更新自身 DB/配置后 `PRAGMA integrity_check=ok`，配置 18 行，`metadata` 2373、`actor_info` 667、`app_databases` 3、`common_picture_exist` 204 与迁移前完全一致；`Cache` cover 938 文件/16,352,781 B、preview 219 文件/12,472,464 B 复制后数量字节一致；`PlaybackCache` 可重建未迁移，旧目录保留。本地 `http://127.0.0.1:5200` `/api/health` 200、ok、disk/embedded 同 1,071,482 B、consistent/stale=false，根页 200、同哈希 `abb48d08…d9ecdac`、标题「片屿 · ReelIsle」。兼容旧域名 `https://jvedio.dayucreate.site/` 现由新正式实例经原隧道服务，公网 health 200 一致、根页 HTTPS 200 同 1,071,482 B/哈希/标题。新域名 `https://reelisle.dayucreate.site/` 仍无 DNS/TLS、未上线，需另行配置 DNSPod A 与双名证书。桌面快捷方式当前入口已更新为「片屿 ReelIsle.lnk」并备份旧快捷方式，不声称控制面板旧安装已删除。
+- **未验证边界保留**：未签名安装器未实际交互安装/卸载；无真实硬件断电、真实手机硬解、真实联网刮削；UI 238/238 的边界不变。
 
 ### 最终构建与验证（2026-12-27 02:29 最终冻结）
 

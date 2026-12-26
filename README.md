@@ -27,10 +27,10 @@
 **不需要管理员权限**，也不会往系统目录写东西；可与旧 Jvedio 安装并存，不覆盖旧安装目录。
 首次启动由 `LegacyDataImporter` 从旧安装**只读**复制到新目录的 staging，逐文件校验 SHA-256/长度并对数据库做 SQLite `PRAGMA integrity_check`，通过后整目录切换提交；旧安装保持原样，作为独立回滚点（不自动另建备份）。旧版仍在运行、旧库损坏或目标空间不足时以退出码 2 阻断启动，不新建库、不改旧数据，隔离失败副本，排除后重启重试；没有旧安装时直接使用新库。迁移细节与兼容键见[部署当前快照](项目文档/部署.md)。
 
-> **Release v2026.12.0** 是片屿 / ReelIsle 品牌首版；内置自动更新与公告检查已停用，更新请手动查看[本项目 Releases](https://github.com/muzlin00-sketch/ReelIsle/releases)；源码及变更见[部署与当前快照](项目文档/部署.md)与 [CHANGELOG](CHANGELOG.md)。
+> **Release [v2026.12.0](https://github.com/muzlin00-sketch/ReelIsle/releases/tag/v2026.12.0)** 已作为片屿 / ReelIsle 品牌首版正式发布（非 draft、非 pre-release、latest，标题「片屿 ReelIsle 2026.12.0 · 品牌首版」）；仓库已改名公开为 `https://github.com/muzlin00-sketch/ReelIsle`。内置自动更新与公告检查已停用，更新请手动查看[本项目 Releases](https://github.com/muzlin00-sketch/ReelIsle/releases)；源码及变更见[部署与当前快照](项目文档/部署.md)与 [CHANGELOG](CHANGELOG.md)。2026-12-27 正式实例已从旧安装目录迁移上线，旧目录原样保留作独立回滚点；本次迁移实测见部署当前快照。
 > 旧版 `v5.4.0` 附件保留在 GitHub Release 历史中，不覆盖也不删除。
 
-> **本次最终冻结（2026-12-27 02:29）**：便携版 `11,628,420 B`，SHA-256 `17d1b7de81198ef3cb2e7c3981ad78f5531135bf0867a0a20c4d85373c2d3687`（同 Release 另附 `.zip.sha256` 105 B 校验文件，内容匹配）；安装版 `10,080,247 B`，SHA-256 `d0120e242f45893b9e6ca3b227985d89be18fca897159779f98f51c2a399fd85`。最终版本 `2026.12.0.0`、发布日期 `2026-12-27`。构建/迁移/UI 回归与「实际交互安装/卸载未验证」等完整边界见[部署当前快照](项目文档/部署.md)。
+> **本次最终冻结（2026-12-27 02:29，已发布上线）**：便携版 `11,628,420 B`，SHA-256 `17d1b7de81198ef3cb2e7c3981ad78f5531135bf0867a0a20c4d85373c2d3687`（同 Release 另附 `.zip.sha256` 105 B 校验文件，内容匹配）；安装版 `10,080,247 B`，SHA-256 `d0120e242f45893b9e6ca3b227985d89be18fca897159779f98f51c2a399fd85`。GitHub 三个附件服务器返回 SHA-256 与本地一致；最终版本 `2026.12.0.0`、发布日期 `2026-12-27`。构建/迁移/UI 回归与「实际交互安装/卸载未验证」等完整边界见[部署当前快照](项目文档/部署.md)。
 
 > **第一次运行会被拦一下**：安装包没有数字签名，Windows 会弹「已保护你的电脑」→ 点「更多信息」→「仍要运行」。
 > 介意的可以直接用便携版。
@@ -44,7 +44,7 @@
 |---|---|
 | Jvedio 维护版 5.4.0（2026-12-26 更新） | [Jvedio-5.4-setup-win-x64.exe](https://github.com/muzlin00-sketch/Jvedio-open/releases/download/v5.4.0/Jvedio-5.4-setup-win-x64.exe) · [Jvedio-5.4-portable-win-x64.zip](https://github.com/muzlin00-sketch/Jvedio-open/releases/download/v5.4.0/Jvedio-5.4-portable-win-x64.zip) |
 
-> 旧仓库改名为 `ReelIsle` 后，旧链接由 GitHub 重定向；旧版仅供回滚/历史参考。
+> 旧仓库及旧 Release/附件 URL 实测 301 跳转到新仓库对应 URL；旧 `v5.4.0` 两个 `Jvedio` 附件原摘要不变、保留历史，仅供回滚/历史参考。
 
 ## 截图
 
