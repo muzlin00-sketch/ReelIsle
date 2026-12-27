@@ -12,7 +12,7 @@
 - 品牌图：`ReelIsle-WPF/ReelIsle/Resources/Picture/ReelIsle.png`
 - 顶栏标识/标题图：`ReelIsle-WPF/ReelIsle/Resources/Picture/logo.png`、`Title.png`
 
-移动端页面已内联片屿 ReelIsle 标识与文案；下述 `Data\theme.json` 仍是桌面端自定义主题的入口，不会改移动端内联 CSS。品牌配色与自定义主题的具体色值以当前构建资源和 `Resources/Web/index.html` 的 `:root` 为准。
+移动端页面沿用原文字标结构（`片屿 <span>ReelIsle</span>` 走 `--fg-primary` / `--accent-deep`）与登录页强调色圆形字标，不另设图标色板；下述 `Data\theme.json` 仍是桌面端自定义主题的入口，不会改移动端内联 CSS。品牌配色与自定义主题的具体色值以当前构建资源和 `Resources/Web/index.html` 的 `:root` 为准。
 
 ---
 
