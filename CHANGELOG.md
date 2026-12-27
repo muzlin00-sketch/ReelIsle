@@ -43,6 +43,12 @@
 - 重建后 Release `ReelIsle.exe` 3,316,736 B `158bc611…4ec32f`；便携包 11,540,094 B `ac200fb1…2921fe4`；setup 9,995,605 B `2edd81df…37275a`；页面 1,053,810 B `1ed4b9a5…762a415`。
 - 移动端回归 238/238 全过（品牌断言按恢复后的原设计对齐，其余用例原样通过）。正式实例与 GitHub `v2026.12.0` 三附件均已替换为纠正后产物。
 
+### 正式域名切换（2026-12-27 15:26）
+
+- **新域名上线**：`https://reelisle.dayucreate.site/` 经同一香港反向隧道提供服务，Let's Encrypt 独立证书（ECDSA，至 2027-03-27 自动续期）；限流、安全响应头与登录节流沿用原配置。
+- **旧域名下线**：`jvedio.dayucreate.site` 的 DNSPod A 记录已删除（解析 NXDOMAIN），HK 侧 vhost 与证书一并移除；旧 vhost 文件留存 `/root/removed-jvedio.dayucreate.site-vhost.conf`。
+- **验证**：新域名公网 `/api/health` 200 且 `consistent=true`，首屏 1,053,810 B 与本地实例同哈希。
+
 ### 最终构建与验证（2026-12-27 12:31 视觉纠正后冻结）
 
 - **构建产物**：Debug、Release、repack、installer 全部 exit 0（含 `ReelIsle.Test` 构建）。最终 PE/程序集版本 `2026.12.0.0`、显示版本 `2026.12`、`RELEASE_DATE=2026-12-27`；`ReelIsle.Core` 信息版本带基线 `ce70c52`；`SuperUtils.dll` 保持 `1.2.0.0`。Release `ReelIsle.exe` 3,316,736 B SHA-256 `158bc6119364a1f6ff66e5c6fb0286f55e64861f11a88a12e337ab867c4ec32f`；Release `ReelIsle.Core.dll` 42,496 B SHA-256 `b344f5d5097ed2f49473386643012659877bb12c4d96fdfc5b2f1c218f121861`；`SuperUtils.dll` 43,008 B SHA-256 `9142f2e32b7969dde6992cf1c3f813fd6d4659b1034469f79335ee453eab85d1`。
