@@ -6,11 +6,11 @@
     <description>片屿 ReelIsle 更新源</description>
     <language>en</language>
     <item>
-      <title>片屿 ReelIsle 2026.12.1.0</title>
-      <pubDate>Thu, 31 Dec 2026 00:05:56 +08:00</pubDate>
-      <sparkle:version>2026.12.1.0</sparkle:version>
-      <sparkle:shortVersionString>2026.12.1.0</sparkle:shortVersionString>
-      <enclosure url="https://github.com/muzlin00-sketch/ReelIsle/releases/download/v2026.12.1/ReelIsle-2026.12.1-setup-win-x64.exe" sparkle:version="2026.12.1.0" sparkle:shortVersionString="2026.12.1.0" length="10465751" sparkle:os="windows" type="application/x-msdos-program" sparkle:criticalUpdate="false" sparkle:signature="kBnlKhBDS/alJda/q4S29NK+VXE0JYk3ctgIkvo/w4p7Gm3hYRQ0GgHNqZXmYFJg0x5oNtWFyuydZW/EJmH2DQ==" />
+      <title>片屿 ReelIsle 2026.12.2.0</title>
+      <pubDate>Thu, 31 Dec 2026 00:11:56 +08:00</pubDate>
+      <sparkle:version>2026.12.2.0</sparkle:version>
+      <sparkle:shortVersionString>2026.12.2.0</sparkle:shortVersionString>
+      <enclosure url="https://github.com/muzlin00-sketch/ReelIsle/releases/download/v2026.12.2/ReelIsle-2026.12.2-setup-win-x64.exe" sparkle:version="2026.12.2.0" sparkle:shortVersionString="2026.12.2.0" length="10465540" sparkle:os="windows" type="application/x-msdos-program" sparkle:criticalUpdate="false" sparkle:signature="vWyEEsjhCvjD1Ay3bp/5CzBDWxfl8DynaWi4TgXdXQk9BU177+9BmfV9q9+mynJmPLzQEKr8WmXCEgN0z1ezBQ==" />
     </item>
   </channel>
 </rss>

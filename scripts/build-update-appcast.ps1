@@ -2,7 +2,7 @@
 #
 # 用法（先构建安装包，再生成 appcast）：
 #   pwsh -NoProfile -File .\scripts\build-update-appcast.ps1
-#   pwsh -NoProfile -File .\scripts\build-update-appcast.ps1 -Version 2026.12.1 -AppVersion 2026.12.1.0
+#   pwsh -NoProfile -File .\scripts\build-update-appcast.ps1 -Version 2026.12.2 -AppVersion 2026.12.2.0
 #
 # 输入：
 #   release\ReelIsle-<Version>-setup-win-x64.exe

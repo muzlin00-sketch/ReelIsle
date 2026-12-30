@@ -74,6 +74,9 @@ namespace ReelIsle.Updater
                 {
                     UIFactory = null,
                     UserInteractionMode = UserInteractionMode.DownloadNoInstall,
+                    // GitHub Release 资产会重定向到不带 .exe 扩展名的签名 URL；固定使用 appcast 中的文件名，
+                    // 否则安装器拿到的文件没有扩展名，NetSparkle 不会按 .exe 构造安装命令。
+                    CheckServerFileName = false,
                     RelaunchAfterUpdate = true,
                     RestartExecutablePath = _options.InstallDir,
                     RestartExecutableName = _mainExe
