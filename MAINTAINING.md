@@ -82,11 +82,11 @@ ReelIsle/
 │  └─ packages/               # NuGet 还原产物（git 忽略）
 ├─ 项目文档/                  # 总览、踩坑、设计规范、部署、模块与维护文档
 ├─ docs/images/               # README 用截图
-└─ release/                   # ReelIsle 2026.12.2 便携版 zip、.zip.sha256、安装版 exe；update-appcast/ 为已签名更新源
+└─ release/                   # ReelIsle 2026.12.3 便携版 zip、.zip.sha256、安装版 exe；update-appcast/ 为已签名更新源
 ```
 
-> `release/ReelIsle-2026.12.2-portable-win-x64.zip` 由 `scripts/repack-release.ps1` 从当前 `ReelIsle-WPF\ReelIsle\bin\Release` 按白名单干净装配（含主输出 `Update\` 更新助手与许可证）；`ReelIsle-2026.12.2-setup-win-x64.exe` 由 `scripts/build-installer.ps1` 以该 zip 为输入、用 `scripts/installer/ReelIsle.iss`（新 AppId）构建；`scripts/build-update-appcast.ps1` 以安装包 PE 版本生成并签名 `release/update-appcast/appcast.xml`。
-> 当前冻结（2026-12-31）：Release 构建（含 `ReelIsle.Updater` 与 `ReelIsle.Test`）、repack、安装器与签名 appcast 均成功；PE/程序集 `2026.12.2.0`、显示版本 `2026.12.2`、`RELEASE_DATE=2026-12-31`。`release/` 当前附件：便携版 zip（12,288,050 B，SHA-256 `70f15abe60813c40702c227e55f1b008e7e4c1fc4d43d451ae66f11b7724474d`）、`.zip.sha256` 侧车（107 B）、安装版 setup（10,465,540 B，SHA-256 `f324ad04cb67e954ad47de1b59e8824220c60706240a8e95f768fc508ce69c26`）与 `update-appcast/appcast.xml`（SHA-256 `7939b035286893bf8ca03be3e272c1201bdb7dbb22bc352700a181d7f9d24dad`）及签名。GitHub Release [`v2026.12.2`](https://github.com/muzlin00-sketch/ReelIsle/releases/tag/v2026.12.2) 为 latest；`2026.12.1` 因下载文件名扩展名缺陷已撤回（Release/tag 删除）。更新助手的检查/下载/验签、优雅关闭与安装批处理、默认 GitHub 源真实下载和安装器文件级升级/保留数据测试见[项目文档/部署.md](项目文档/部署.md)当前快照；**交互桌面上的开始菜单/卸载注册表集成与实际 GUI 点击未验证**。
+> `release/ReelIsle-2026.12.3-portable-win-x64.zip` 由 `scripts/repack-release.ps1` 从当前 `ReelIsle-WPF\ReelIsle\bin\Release` 按白名单干净装配（含主输出 `Update\` 更新助手与许可证）；`ReelIsle-2026.12.3-setup-win-x64.exe` 由 `scripts/build-installer.ps1` 以该 zip 为输入、用 `scripts/installer/ReelIsle.iss`（新 AppId）构建；`scripts/build-update-appcast.ps1` 以安装包 PE 版本生成并签名 `release/update-appcast/appcast.xml`。
+> 当前冻结（2026-12-31）：Release 构建（含 `ReelIsle.Updater` 与 `ReelIsle.Test`）、repack、安装器与签名 appcast 均成功；PE/程序集 `2026.12.3.0`、显示版本 `2026.12.3`、`RELEASE_DATE=2026-12-31`。`release/` 当前附件：便携版 zip（12,288,189 B，SHA-256 `66d28a9e5de13617cfd3bbff2271c01fdab0bb0a2645bddd3cd6870ac7c7d3e2`）、`.zip.sha256` 侧车（107 B）、安装版 setup（10,466,783 B，SHA-256 `6be3f8f7ddef3c447f13bf8b436ea4c7fe1c3945c15b4916f81489ca2b021859`）与 `update-appcast/appcast.xml`（SHA-256 `88ce4338eab5ba3347a860962d7f78d146496b6bdc7d80ebfb32e2ff543476f2`）及签名。GitHub Release [`v2026.12.3`](https://github.com/muzlin00-sketch/ReelIsle/releases/tag/v2026.12.3) 为 latest；`2026.12.1` 因下载文件名扩展名缺陷、`2026.12.2` 因更新助手关闭窗口后可能残留进程均已撤回（Release/tag 删除）。更新助手的检查/下载/验签、优雅关闭与安装批处理、窗口关闭退出、默认 GitHub 源真实下载和安装器文件级升级/保留数据测试见[项目文档/部署.md](项目文档/部署.md)当前快照；**交互桌面上的开始菜单/卸载注册表集成与实际 GUI 点击未验证**。
 > Ed25519 私钥只保存在发布机 `%USERPROFILE%\.agents\local\reelisle-update\keys\`，不入库、不进应用；公钥硬编码在 `ReelIsle.Updater\UpdateConstants.cs`，`build-update-appcast.ps1` 会先校验密钥公钥与内置值一致。发布新版本时需同步修改主程序、Core、更新助手的版本号和安装器默认版本，再重新打包/签名并上传 Release。
 
 ## 维护边界建议

@@ -51,7 +51,7 @@
 
 ## 更新助手随附的第三方组件（`ReelIsle.Updater`）
 
-自 `2026.12.2` 起，安装包与便携包的 `Update\` 目录随附独立更新助手及其依赖。这些程序集均为未修改的第三方二进制，只随更新助手分发；许可证原文随附在 `ReelIsle-WPF/ReelIsle.Updater/Licenses/`，并复制到发布包的 `Update\Licenses\`。
+自 `2026.12.3` 起，安装包与便携包的 `Update\` 目录随附独立更新助手及其依赖。这些程序集均为未修改的第三方二进制，只随更新助手分发；许可证原文随附在 `ReelIsle-WPF/ReelIsle.Updater/Licenses/`，并复制到发布包的 `Update\Licenses\`。
 
 | 组件 / 程序集 | 来源 | 许可证 | 随附文本 |
 |---|---|---|---|

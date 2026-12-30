@@ -12,27 +12,27 @@
 普通影片（电影 / 剧集 / 动画）也能用：内置豆瓣 / TMDB / Bangumi 三个刮削源，按文件名自动匹配。
 
 本仓库是 [hitchao/Jvedio](https://github.com/hitchao/Jvedio)（GPL-3.0，上游已归档）的**修改版**，
-自 2026-12-27 起以**片屿 / ReelIsle**发布（日历版本 `2026.12.2`，承接维护版 5.4 全部功能）。
+自 2026-12-27 起以**片屿 / ReelIsle**发布（日历版本 `2026.12.3`，承接维护版 5.4 全部功能）。
 上游基础上做了较多重构与功能补充，构建环境与工具链见 [MAINTAINING.md](MAINTAINING.md)，
 历史改动记录见 [项目文档/维护/历史改动.md](项目文档/维护/历史改动.md)，对外可见的变化见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 下载（ReelIsle 2026.12.2）
+## 下载（ReelIsle 2026.12.3）
 
 | 版本 | 适合谁 | 文件 |
 |---|---|---|
-| **安装版**（推荐，双击装完就能用） | 不想折腾目录，要开始菜单快捷方式和卸载 | [ReelIsle-2026.12.2-setup-win-x64.exe](https://github.com/muzlin00-sketch/ReelIsle/releases/download/v2026.12.2/ReelIsle-2026.12.2-setup-win-x64.exe) |
-| **便携版**（解压即用） | 放 U 盘、多台机器拷着用、不想装 | [ReelIsle-2026.12.2-portable-win-x64.zip](https://github.com/muzlin00-sketch/ReelIsle/releases/download/v2026.12.2/ReelIsle-2026.12.2-portable-win-x64.zip) |
+| **安装版**（推荐，双击装完就能用） | 不想折腾目录，要开始菜单快捷方式和卸载 | [ReelIsle-2026.12.3-setup-win-x64.exe](https://github.com/muzlin00-sketch/ReelIsle/releases/download/v2026.12.3/ReelIsle-2026.12.3-setup-win-x64.exe) |
+| **便携版**（解压即用） | 放 U 盘、多台机器拷着用、不想装 | [ReelIsle-2026.12.3-portable-win-x64.zip](https://github.com/muzlin00-sketch/ReelIsle/releases/download/v2026.12.3/ReelIsle-2026.12.3-portable-win-x64.zip) |
 
 安装版与便携版内容一致。安装版使用独立 AppId，装到 `%LOCALAPPDATA%\Programs\ReelIsle`，建开始菜单快捷方式，
 **不需要管理员权限**，也不会往系统目录写东西；可与旧 Jvedio 安装并存，不覆盖旧安装目录。
 首次启动由 `LegacyDataImporter` 从旧安装**只读**复制到新目录的 staging，逐文件校验 SHA-256/长度并对数据库做 SQLite `PRAGMA integrity_check`，通过后整目录切换提交；旧安装保持原样，作为独立回滚点（不自动另建备份）。旧版仍在运行、旧库损坏或目标空间不足时以退出码 2 阻断启动，不新建库、不改旧数据，隔离失败副本，排除后重启重试；没有旧安装时直接使用新库。迁移细节与兼容键见[部署当前快照](项目文档/部署.md)。
 
-> **自动更新（2026.12.2 起）**：应用启动后每 24 小时检查一次本项目 GitHub Releases 的更新源 `appcast.xml`，发现新版可按设置自动下载；更新源与安装包都带 Ed25519 签名，应用只信任内置公钥。下载并验签完成后需点击「重启并安装」，主程序会退出，安装器在原目录静默升级并重新打开应用；升级保留 `config.ini`、`Data\theme.json` 与 `data\` 用户数据。可在「设置 → 基础 → 更新」关闭自动检查或自动下载，菜单「检查更新」可随时手动检查。旧 Jvedio 上游更新/公告源继续保持停用，公告检查不在本次自动更新范围内。
+> **自动更新（2026.12.3 起）**：应用启动后每 24 小时检查一次本项目 GitHub Releases 的更新源 `appcast.xml`，发现新版可按设置自动下载；更新源与安装包都带 Ed25519 签名，应用只信任内置公钥。下载并验签完成后需点击「重启并安装」，主程序会退出，安装器在原目录静默升级并重新打开应用；升级保留 `config.ini`、`Data\theme.json` 与 `data\` 用户数据。可在「设置 → 基础 → 更新」关闭自动检查或自动下载，菜单「检查更新」可随时手动检查。旧 Jvedio 上游更新/公告源继续保持停用，公告检查不在本次自动更新范围内。
 >
-> **从 2026.12.0 首次升级**：`2026.12.0` 尚未包含更新助手，请先手动下载本页安装版或便携版升级到 `2026.12.2`；从本版起，后续版本可在应用内自动更新。
-> 旧版 `v2026.12.0` 与 `v5.4.0` 附件保留在 GitHub Release 历史中，不覆盖也不删除。
+> **从 2026.12.0 首次升级**：`2026.12.0` 尚未包含更新助手，请先手动下载本页安装版或便携版升级到 `2026.12.3`；从本版起，后续版本可在应用内自动更新。
+> 旧版 `v2026.12.0` 与 `v5.4.0` 附件保留在 GitHub Release 历史中，不覆盖也不删除；已撤回的 `2026.12.1`、`2026.12.2` 不在 Release 中。
 
-> **Release [v2026.12.2](https://github.com/muzlin00-sketch/ReelIsle/releases/tag/v2026.12.2)** 已作为带内置自动更新的正式版发布（非 draft、非 pre-release、latest，标题「片屿 ReelIsle 2026.12.2 · 自动更新」）；仓库为 `https://github.com/muzlin00-sketch/ReelIsle`。本次最终冻结（2026-12-31）：便携版 `12,288,050 B`，SHA-256 `70f15abe60813c40702c227e55f1b008e7e4c1fc4d43d451ae66f11b7724474d`（同 Release 另附 `.zip.sha256` 105 B 校验文件）；安装版 `10,465,540 B`，SHA-256 `f324ad04cb67e954ad47de1b59e8824220c60706240a8e95f768fc508ce69c26`；最终版本 `2026.12.2.0`、显示版本 `2026.12.2`、发布日期 `2026-12-31`。更新源 `appcast.xml` 与签名也随 Release 发布；GitHub 资产摘要与本地一致。源码、构建与验证边界见[部署当前快照](项目文档/部署.md)与 [CHANGELOG](CHANGELOG.md)。
+> **Release [v2026.12.3](https://github.com/muzlin00-sketch/ReelIsle/releases/tag/v2026.12.3)** 已作为带内置自动更新的正式版发布（非 draft、非 pre-release、latest，标题「片屿 ReelIsle 2026.12.3 · 自动更新」）；仓库为 `https://github.com/muzlin00-sketch/ReelIsle`。本次最终冻结（2026-12-31）：便携版 `12,288,189 B`，SHA-256 `66d28a9e5de13617cfd3bbff2271c01fdab0bb0a2645bddd3cd6870ac7c7d3e2`（同 Release 另附 `.zip.sha256` 107 B 校验文件）；安装版 `10,466,783 B`，SHA-256 `6be3f8f7ddef3c447f13bf8b436ea4c7fe1c3945c15b4916f81489ca2b021859`；最终版本 `2026.12.3.0`、显示版本 `2026.12.3`、发布日期 `2026-12-31`。更新源 `appcast.xml` 与签名也随 Release 发布；GitHub 资产摘要与本地一致。源码、构建与验证边界见[部署当前快照](项目文档/部署.md)与 [CHANGELOG](CHANGELOG.md)。
 
 > **第一次运行会被拦一下**：安装包没有数字签名，Windows 会弹「已保护你的电脑」→ 点「更多信息」→「仍要运行」。
 > 介意的可以直接用便携版。
@@ -163,7 +163,7 @@ pwsh -NoProfile -File .\build.ps1 -Configuration Release
 | `项目文档/` | 项目总览、踩坑约定、设计规范、部署、模块文档 |
 | `build.ps1` | 一键构建脚本 |
 | `MAINTAINING.md` | 构建环境、工具链与目录说明 |
-| `release/` | 当前 ReelIsle 便携版 zip、安装版 exe 与已签名更新源（2026.12.2）；构建/验签脚本见 `scripts/` |
+| `release/` | 当前 ReelIsle 便携版 zip、安装版 exe 与已签名更新源（2026.12.3）；构建/验签脚本见 `scripts/` |
 
 ## 参与开发
 
