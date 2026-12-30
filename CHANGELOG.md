@@ -5,6 +5,29 @@
 
 自 `2026.12.0` 起采用日历版本：PE 四段文件版本 `2026.12.0.0`，包/安装器短版本 `2026.12`，GitHub Release tag `v2026.12.0`。上游 5.4 及更早的维护版条目作为历史保留在下方。
 
+## 2026.12.2（自动更新首版，2026-12-31）
+
+> 首个内置自动更新的正式版（PE/程序集 `2026.12.2.0`，显示版本 `2026.12.2`，发布包短版本 `2026.12.2`，发布日期 `2026-12-31`）。`2026.12.1` 构建因下载文件名缺少 `.exe` 扩展名的问题已撤回，未作为正式版本提供。完整构建指纹、发布资产与验收边界见[部署当前快照](项目文档/部署.md)。
+
+### 自动更新
+
+- 新增独立更新助手 `ReelIsle.Updater`（`Update\ReelIsle.Updater.exe`），基于 NetSparkleUpdater 3.1.0 的 Sparkle appcast 流程，隔离在独立进程中，避免为其引入的 `System.Text.Json` 等依赖影响主程序。
+- 更新源固定为 `https://github.com/muzlin00-sketch/ReelIsle/releases/latest/download/appcast.xml`，安装包与 appcast 均使用 Ed25519 签名；应用内置公钥，验签失败（篡改 appcast 或安装包）即拒绝更新。下载文件名固定取自 appcast，避免 GitHub 重定向后的资产 URL 造成 `.exe` 扩展名丢失。
+- 「设置 → 基本 → 更新」新增「启动后自动检查更新（每 24 小时）」与「发现更新后自动下载」；启动 60 秒后最多检查一次，状态记录在本机 `%LOCALAPPDATA%\ReelIsle\Update\`（不可写时回退到安装目录 `data\<用户>\Update\`）。下载并验签完成后仍需用户点击「重启并安装」。
+- 安装前由主程序的本机命名事件请求正常退出，更新助手退出后由 NetSparkleUpdater 的批处理等待并调用 Inno Setup 静默安装；安装参数包含 `/SILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<安装目录>" /LOG="..."`。升级保留 `config.ini`、`Data\theme.json` 与 `data\` 用户数据，完成后自动重新拉起主程序。
+- 手动「检查更新」菜单改为启动更新助手；旧 Jvedio 上游更新/公告源保持停用，公告检查未恢复。主程序缺失更新助手或启动失败时回退到提示手动前往 Releases 页面。
+
+### 发布与验证
+
+- 新增 `scripts\build-update-appcast.ps1`（调用 `NetSparkleUpdater.Tools.AppCastGenerator` 2.9.0 生成并校验签名更新源）；构建链新增更新助手与许可证文本；Inno 安装器改用四段 `VersionInfoVersion={#AppVersion}` 并排除 `config.ini`、`Data\theme.json` 的覆盖（首次安装才写入默认值）。
+- Release 构建、便携包、安装包、签名 appcast 均成功；GitHub Release [`v2026.12.2`](https://github.com/muzlin00-sketch/ReelIsle/releases/tag/v2026.12.2) 已发布为 latest（非 draft、非 pre-release）：
+  - 便携包 `ReelIsle-2026.12.2-portable-win-x64.zip`：12,288,050 B，SHA-256 `70f15abe60813c40702c227e55f1b008e7e4c1fc4d43d451ae66f11b7724474d`（90 个条目；附 `.zip.sha256`）。
+  - 安装包 `ReelIsle-2026.12.2-setup-win-x64.exe`：10,465,540 B，SHA-256 `f324ad04cb67e954ad47de1b59e8824220c60706240a8e95f768fc508ce69c26`。
+  - `appcast.xml`：SHA-256 `7939b035286893bf8ca03be3e272c1201bdb7dbb22bc352700a181d7f9d24dad`；`appcast.xml.signature`：SHA-256 `fb13997343038a2f1a98553a30377a60f9dd3ead959f041ee753b4864de92251`。GitHub 资产摘要与本地一致。
+- 更新助手实测：本地签名源发现更新、下载与验签成功；篡改安装包/篡改 appcast 均被拒绝；同版本返回无更新；优雅关闭事件（.NET Framework 进程）、安装批处理等待安装器退出及重新拉起主程序均通过。最终 Release 助手直接访问 GitHub 固定更新源，下载 `2026.12.2` 安装包得到 `ReelIsle-2026.12.2-setup-win-x64.exe`，Ed25519 验签成功，下载文件 SHA-256 与发布值一致。
+- 安装器文件级验证（关闭开始菜单/卸载注册表项的同规则测试变体，受当前受限会话无法写用户开始菜单与 HKCU 的限制）：旧 `2026.12.0` 目录静默升级后主程序与 `Update\` 助手为 `2026.12.2.0`，`config.ini`、`Data\theme.json`、`data\` 标记文件哈希全部保持不变；空目录静默安装正确写入默认配置。
+- **验证边界**：未在真实交互桌面完成开始菜单/卸载注册表集成与实际点击「重启并安装」的图形界面操作；未对正式生产实例执行原地升级（截至本节记录时生产实例仍为 `2026.12.0.0`，需先从 Releases 手动升级到本版一次）。从本版起后续版本才具备应用内自动更新能力。
+
 ## 2026.12.0（片屿 / ReelIsle 品牌首版，2026-12-27）
 
 > 片屿 / ReelIsle 品牌首版（发布日期 2026-12-27），日历版本从头计；**承接维护版 5.4 全部功能**，版本号重置不代表功能回退。当前构建、资产与验收记录见[部署当前快照](项目文档/部署.md)。

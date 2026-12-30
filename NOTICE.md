@@ -49,6 +49,18 @@
 其余 NuGet 依赖（EntityFramework、MySql.Data、BouncyCastle、ExCSS、Fare、FontAwesome.WPF 等）
 在构建时由 NuGet 还原，不随仓库分发，许可证见各包页面。
 
+## 更新助手随附的第三方组件（`ReelIsle.Updater`）
+
+自 `2026.12.2` 起，安装包与便携包的 `Update\` 目录随附独立更新助手及其依赖。这些程序集均为未修改的第三方二进制，只随更新助手分发；许可证原文随附在 `ReelIsle-WPF/ReelIsle.Updater/Licenses/`，并复制到发布包的 `Update\Licenses\`。
+
+| 组件 / 程序集 | 来源 | 许可证 | 随附文本 |
+|---|---|---|---|
+| NetSparkleUpdater / `NetSparkle.dll` 3.1.0 | [NetSparkleUpdater/NetSparkle](https://github.com/NetSparkleUpdater/NetSparkle)（Deadpikle、Dirk Eisenberg 及贡献者） | MIT | `Licenses/NetSparkle.LICENSE.txt` |
+| Chaos.NaCl / `Chaos.NaCl.dll` 0.9.4（NetSparkleUpdater 维护） | [NetSparkleUpdater/Chaos.NaCl](https://github.com/NetSparkleUpdater/Chaos.NaCl)（Deadpikle、CodesInChaos 等） | MIT；部分实现来自 BouncyCastle（MIT）与 Public Domain，详见随附文本 | `Licenses/Chaos.NaCl.LICENSE.txt` |
+| Microsoft .NET 组件：`System.Text.Json` 10.0.7、`System.IO.Pipelines` 10.0.7、`System.Text.Encodings.Web` 10.0.7、`Microsoft.Bcl.AsyncInterfaces` 10.0.7、`System.Buffers` 4.6.1、`System.Memory` 4.6.3、`System.Runtime.CompilerServices.Unsafe` 6.1.2、`System.Threading.Tasks.Extensions` 4.6.3、`System.Numerics.Vectors` 4.5.0、`System.ValueTuple` 4.6.2 | [dotnet/runtime](https://github.com/dotnet/runtime)、[dotnet/maintenance-packages](https://github.com/dotnet/maintenance-packages)（.NET Foundation and Contributors） | MIT | `Licenses/dotnet.LICENSE.txt`、`Licenses/dotnet.THIRD-PARTY-NOTICES.txt` |
+
+更新助手使用上述组件读取并校验 Sparkle appcast、做 Ed25519 验签与下载安装调度。
+
 ## 自带的刮削器插件（`plugins/crawlers/bus/`）
 
 `plugins/crawlers/bus/` 下是 **JavBus 番号插件**（`BusCrawler.dll` 1.4.0，2023-09-29）：
