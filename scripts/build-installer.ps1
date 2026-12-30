@@ -2,18 +2,18 @@
 #
 # 用法：
 #   pwsh -NoProfile -File .\scripts\build-installer.ps1
-#   pwsh -NoProfile -File .\scripts\build-installer.ps1 -Version 2026.12.2 -AppVersion 2026.12.2.0
+#   pwsh -NoProfile -File .\scripts\build-installer.ps1 -Version 2026.12.3 -AppVersion 2026.12.3.0
 #
 # 前置：装了 Inno Setup 6（winget install JRSoftware.InnoSetup）。
-# 输入：release\ReelIsle-<短版本>-portable-win-x64.zip（默认 2026.12.2）
+# 输入：release\ReelIsle-<短版本>-portable-win-x64.zip（默认 2026.12.3）
 # 输出：release\ReelIsle-<短版本>-setup-win-x64.exe
 #
 # 安装器使用新 AppId、默认装到 %LOCALAPPDATA%\Programs\ReelIsle，与旧 Jvedio 安装并存：
 # 不覆盖、不卸载、不关闭旧版。安装包不签名，首次运行会有 SmartScreen 提示，README 里写了怎么过。
 
 param(
-    [string]$Version = '2026.12.2',
-    [string]$AppVersion = '2026.12.2.0',
+    [string]$Version = '2026.12.3',
+    [string]$AppVersion = '2026.12.3.0',
     [string]$PortableZip = ''
 )
 

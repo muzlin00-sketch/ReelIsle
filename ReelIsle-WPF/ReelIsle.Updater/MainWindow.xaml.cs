@@ -5,6 +5,7 @@ using NetSparkleUpdater.Enums;
 using NetSparkleUpdater.Events;
 using NetSparkleUpdater.SignatureVerifiers;
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
@@ -46,11 +47,26 @@ namespace ReelIsle.Updater
         private bool _closingForInstall;
         private bool _started;
         private bool _installingFailedShown;
+        private bool _shuttingDown;
 
         public MainWindow(UpdaterOptions options)
         {
             _options = options;
             InitializeComponent();
+
+            Closing += OnWindowClosing;
+            Closed += (sender, args) =>
+            {
+                if (!_closingForInstall && _downloading && _sparkle != null)
+                {
+                    try { _sparkle.CancelFileDownload(); } catch { }
+                }
+                if (!_closingForInstall)
+                {
+                    CloseQuietly();
+                }
+            };
+
             _mainExe = Path.Combine(_options.InstallDir, "ReelIsle.exe");
             CurrentVersionText.Text = "当前版本 " + FormatDisplayVersion(GetCurrentVersion());
 
@@ -108,13 +124,16 @@ namespace ReelIsle.Updater
                 SetState(UiState.Error, "更新程序无法启动。", _fatalError, "关闭");
             }
 
-            Closed += (sender, args) =>
+        }
+
+        private void OnWindowClosing(object sender, CancelEventArgs e)
+        {
+            if (_installing && !_closingForInstall)
             {
-                if (!_closingForInstall && _downloading && _sparkle != null)
-                {
-                    try { _sparkle.CancelFileDownload(); } catch { }
-                }
-            };
+                // 安装流程已开始（主程序可能已被关闭），此时用户点右上角关闭会中断安装。
+                e.Cancel = true;
+                UpdateLog.Warn("window close ignored while installing");
+            }
         }
 
         private string GetCurrentVersion()
@@ -721,7 +740,14 @@ namespace ReelIsle.Updater
                     ReleasePageButton.IsEnabled = false;
                     break;
                 case UiState.Error:
-                    IfAction("关闭", "close");
+                    if (string.Equals(actionText, "关闭", StringComparison.Ordinal))
+                    {
+                        IfAction(null, null);
+                    }
+                    else
+                    {
+                        IfAction("关闭", "close");
+                    }
                     break;
             }
 
@@ -780,6 +806,8 @@ namespace ReelIsle.Updater
 
         private void CloseQuietly()
         {
+            if (_shuttingDown) return;
+            _shuttingDown = true;
             try
             {
                 Application.Current.Shutdown(0);

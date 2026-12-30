@@ -18,10 +18,10 @@
 ; AppVersion 为四段文件版本（如 2026.12.0.0），同时写入安装包的 VersionInfoVersion，
 ; 在线更新 appcast 的版本号取自安装包 PE FileVersion；发布包与安装包文件名用短版本。
 #ifndef AppVersion
-  #define AppVersion "2026.12.2.0"
+  #define AppVersion "2026.12.3.0"
 #endif
 #ifndef ShortVersion
-  #define ShortVersion "2026.12.2"
+  #define ShortVersion "2026.12.3"
 #endif
 
 #ifndef SourceDir
