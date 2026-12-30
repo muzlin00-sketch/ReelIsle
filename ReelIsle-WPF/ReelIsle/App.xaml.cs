@@ -108,6 +108,9 @@ namespace ReelIsle
             Logger.Info($"display version: {App.GetLocalVersion()}");
             Logger.Info($"release date: {ConfigManager.RELEASE_DATE}");
 
+            // 更新助手安装前通过本机命名事件请求主程序正常退出；启动早期就创建，覆盖启动窗口里的手动检查。
+            ReelIsle.Upgrade.UpgradeHelper.EnsureCloseListener();
+
 #if DEBUG
 #else
             bool createNew;
@@ -192,7 +195,7 @@ namespace ReelIsle
             Version version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
             if (!format)
                 return version.ToString();
-            // 四段版本号 2026.12.0.0 对用户展示为日历版本 2026.12：
+            // 四段版本号（如 2026.12.1.0）对用户展示为日历版本（如 2026.12.1）：
             // 修订号为 0 去掉第四段，构建号也为 0 再去掉第三段；非零段一律保留。
             string local = version.Major + "." + version.Minor;
             if (version.Build > 0)

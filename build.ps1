@@ -13,7 +13,8 @@
       1. ReelIsle.SuperUtils  —— 自建 SuperUtils.dll（闭源库的源码替代）
       2. ReelIsle.Core        —— netstandard2.0 核心库，SDK 风格项目，需要 dotnet CLI
       3. ReelIsle             —— 主程序，通过 HintPath 引用上面两者的产物
-      4. ReelIsle.Test        —— 单元/UI 测试工程（ProjectReference 主项目，校验自有命名空间/引用可编译）
+      4. ReelIsle.Updater     —— 独立更新助手（NetSparkleUpdater），复制到主程序输出目录的 Update\
+      5. ReelIsle.Test        —— 单元/UI 测试工程（ProjectReference 主项目，校验自有命名空间/引用可编译）
 
 .PARAMETER Configuration
     Debug（默认）或 Release。
@@ -40,6 +41,7 @@ $sln = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle.sln'
 $superUtilsProj = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle.SuperUtils\ReelIsle.SuperUtils.csproj'
 $coreProj = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle.Core\ReelIsle.Core.csproj'
 $proj = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle\ReelIsle.csproj'
+$updaterProj = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle.Updater\ReelIsle.Updater.csproj'
 $testProj = Join-Path $repoRoot 'ReelIsle-WPF\ReelIsle.Test\ReelIsle.Test.csproj'
 $packagesDir = Join-Path $repoRoot 'ReelIsle-WPF\packages'
 $toolsDir = Join-Path $repoRoot '_buildtools'
@@ -66,15 +68,15 @@ $msbuild = $msbuildCandidates | Where-Object { Test-Path -LiteralPath $_ } | Sel
 if (-not $msbuild) {
     throw '未找到 .NET Framework MSBuild（v4.0.30319）。请安装 .NET Framework 4.x 开发工具。'
 }
-Write-Host "[1/7] MSBuild: $msbuild"
+Write-Host "[1/8] MSBuild: $msbuild"
 
 # 2. 准备 nuget.exe
 if (-not (Test-Path -LiteralPath $nuget)) {
-    Write-Host '[2/7] 下载 nuget.exe ...'
+    Write-Host '[2/8] 下载 nuget.exe ...'
     New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
     Invoke-WebRequest -Uri 'https://dist.nuget.org/win-x86-commandline/latest/nuget.exe' -OutFile $nuget -UseBasicParsing
 } else {
-    Write-Host '[2/7] nuget.exe 已存在'
+    Write-Host '[2/8] nuget.exe 已存在'
 }
 
 # 3. 还原依赖 + 补齐构建工具包
@@ -82,7 +84,7 @@ if (-not (Test-Path -LiteralPath $nuget)) {
 #    Core（SDK 风格 / PackageReference）的依赖由 dotnet build 自己还原。
 #    nuget.exe 会先用 MSBuild 探测项目类型，探测失败时打一条 MSB4066（随后它自己会说明"仅还原 packages.config"），
 #    这条不是构建错误，这里过滤掉，避免新人误以为构建失败。
-Write-Host '[3/7] 还原 NuGet 包 ...'
+Write-Host '[3/8] 还原 NuGet 包 ...'
 foreach ($restoreProj in @($proj, $testProj)) {
     $restoreOutput = & $nuget restore $restoreProj -PackagesDirectory $packagesDir -NonInteractive 2>&1
     $restoreExit = $LASTEXITCODE
@@ -105,7 +107,7 @@ foreach ($pkg in $extraPackages) {
 
 # 4. 构建 ReelIsle.SuperUtils（自建 SuperUtils.dll）
 if (Test-Path -LiteralPath $superUtilsProj) {
-    Write-Host "[4/7] 构建 ReelIsle.SuperUtils ($Configuration) ..."
+    Write-Host "[4/8] 构建 ReelIsle.SuperUtils ($Configuration) ..."
     & $msbuild $superUtilsProj /t:Build /p:Configuration=$Configuration /v:m /nologo
     if ($LASTEXITCODE -ne 0) { throw "ReelIsle.SuperUtils 构建失败（exit $LASTEXITCODE）" }
 } else {
@@ -118,22 +120,53 @@ if (Test-Path -LiteralPath $coreProj) {
     if (-not $dotnetExe) {
         throw '构建 ReelIsle.Core 需要 dotnet CLI（netstandard2.0 SDK 风格项目），未找到 dotnet。'
     }
-    Write-Host "[5/7] 构建 ReelIsle.Core ($Configuration) ..."
+    Write-Host "[5/8] 构建 ReelIsle.Core ($Configuration) ..."
     & dotnet build $coreProj -c $Configuration --nologo -v:m
     if ($LASTEXITCODE -ne 0) { throw "ReelIsle.Core 构建失败（exit $LASTEXITCODE）" }
 } else {
-    Write-Host '[5/7] 跳过 ReelIsle.Core（项目不存在）'
+    Write-Host '[5/8] 跳过 ReelIsle.Core（项目不存在）'
 }
 
 # 6. 构建主项目
 $target = if ($Clean) { 'Rebuild' } else { 'Build' }
-Write-Host "[6/7] 构建主项目 ($Configuration, $target) ..."
+Write-Host "[6/8] 构建主项目 ($Configuration, $target) ..."
 & $msbuild $proj /t:$target /p:Configuration=$Configuration /v:m /nologo
 if ($LASTEXITCODE -ne 0) { throw "构建失败（exit $LASTEXITCODE）" }
 
-# 7. 构建 ReelIsle.Test（测试工程；同时验证对 ReelIsle 主程序与 SuperUtils shim 的引用闭合）
+# 7. 构建独立更新助手，并复制到主程序输出的 Update\（主程序只按这个相对路径启动它）
+if (-not (Test-Path -LiteralPath $updaterProj)) {
+    throw "找不到 ReelIsle.Updater 项目：$updaterProj"
+}
+Write-Host "[7/8] 构建 ReelIsle.Updater ($Configuration) ..."
+& dotnet build $updaterProj -c $Configuration --nologo -v:m
+if ($LASTEXITCODE -ne 0) { throw "ReelIsle.Updater 构建失败（exit $LASTEXITCODE）" }
+
+$updaterOut = Join-Path $repoRoot "ReelIsle-WPF\ReelIsle.Updater\bin\$Configuration"
+$updateDir = Join-Path $repoRoot "ReelIsle-WPF\ReelIsle\bin\$Configuration\Update"
+if (-not (Test-Path -LiteralPath $updaterOut)) { throw "更新助手构建目录不存在：$updaterOut" }
+if (Test-Path -LiteralPath $updateDir) {
+    $updateFull = [IO.Path]::GetFullPath($updateDir)
+    $expectedUpdate = [IO.Path]::GetFullPath((Join-Path $repoRoot "ReelIsle-WPF\ReelIsle\bin\$Configuration\Update"))
+    if ($updateFull -ne $expectedUpdate) { throw "更新助手输出目录异常，拒绝清理：$updateFull" }
+    Remove-Item -LiteralPath $updateDir -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $updateDir | Out-Null
+$updaterFiles = Get-ChildItem -LiteralPath $updaterOut -Recurse -File |
+    Where-Object { $_.Extension.ToLowerInvariant() -notin @('.pdb', '.xml') }
+foreach ($f in $updaterFiles) {
+    $relative = $f.FullName.Substring($updaterOut.Length).TrimStart('\', '/')
+    $target = Join-Path $updateDir $relative
+    $targetParent = Split-Path -Parent $target
+    if (-not (Test-Path -LiteralPath $targetParent)) { New-Item -ItemType Directory -Force -Path $targetParent | Out-Null }
+    Copy-Item -LiteralPath $f.FullName -Destination $target -Force
+}
+$updaterExe = Join-Path $updateDir 'ReelIsle.Updater.exe'
+if (-not (Test-Path -LiteralPath $updaterExe)) { throw "未生成更新助手：$updaterExe" }
+Write-Host "      已复制更新助手到 $updateDir"
+
+# 8. 构建 ReelIsle.Test（测试工程；同时验证对 ReelIsle 主程序与 SuperUtils shim 的引用闭合）
 if (Test-Path -LiteralPath $testProj) {
-    Write-Host "[7/7] 构建 ReelIsle.Test ($Configuration) ..."
+    Write-Host "[8/8] 构建 ReelIsle.Test ($Configuration) ..."
     & $msbuild $testProj /t:Build /p:Configuration=$Configuration /v:m /nologo
     if ($LASTEXITCODE -ne 0) { throw "ReelIsle.Test 构建失败（exit $LASTEXITCODE）" }
 } else {

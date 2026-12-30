@@ -1,0 +1,175 @@
+<Window
+    x:Class="ReelIsle.Updater.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="片屿 ReelIsle · 检查更新"
+    Width="480"
+    Height="380"
+    MinWidth="480"
+    MinHeight="320"
+    WindowStartupLocation="CenterScreen"
+    ResizeMode="NoResize"
+    Background="#F0F0EB"
+    Foreground="#3A3A35"
+    FontFamily="Microsoft YaHei UI, Microsoft YaHei, Segoe UI"
+    FontSize="13"
+    UseLayoutRounding="True"
+    SnapsToDevicePixels="True">
+    <Window.Resources>
+        <SolidColorBrush x:Key="Brush.Bg" Color="#F0F0EB" />
+        <SolidColorBrush x:Key="Brush.Card" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="Brush.Border" Color="#E7E7E1" />
+        <SolidColorBrush x:Key="Brush.Fg" Color="#3A3A35" />
+        <SolidColorBrush x:Key="Brush.FgMuted" Color="#6E6E66" />
+        <SolidColorBrush x:Key="Brush.Accent" Color="#87A48E" />
+        <SolidColorBrush x:Key="Brush.AccentDeep" Color="#5A7A63" />
+        <SolidColorBrush x:Key="Brush.AccentWash" Color="#EDF3EF" />
+
+        <Style x:Key="BaseButton" TargetType="Button">
+            <Setter Property="Height" Value="34" />
+            <Setter Property="MinWidth" Value="88" />
+            <Setter Property="Padding" Value="16,0" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border
+                            x:Name="Bd"
+                            Background="{TemplateBinding Background}"
+                            CornerRadius="17"
+                            Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.86" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.72" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Bd" Property="Opacity" Value="0.42" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource BaseButton}">
+            <Setter Property="Background" Value="{StaticResource Brush.AccentDeep}" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+
+        <Style x:Key="SecondaryButton" TargetType="Button" BasedOn="{StaticResource BaseButton}">
+            <Setter Property="Background" Value="#E7E7E1" />
+            <Setter Property="Foreground" Value="{StaticResource Brush.Fg}" />
+        </Style>
+
+        <Style x:Key="LinkButton" TargetType="Button" BasedOn="{StaticResource BaseButton}">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{StaticResource Brush.AccentDeep}" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <ContentPresenter HorizontalAlignment="Left" VerticalAlignment="Center" />
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Opacity" Value="0.72" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid Margin="24,20,24,18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <TextBlock
+            Grid.Row="0"
+            FontSize="20"
+            FontWeight="Bold"
+            Foreground="{StaticResource Brush.Fg}"
+            Text="检查更新" />
+
+        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,6,0,12">
+            <TextBlock x:Name="CurrentVersionText" Foreground="{StaticResource Brush.FgMuted}" />
+            <TextBlock x:Name="LatestVersionText" Margin="14,0,0,0" Foreground="{StaticResource Brush.AccentDeep}" Visibility="Collapsed" />
+        </StackPanel>
+
+        <Border
+            Grid.Row="2"
+            Background="{StaticResource Brush.Card}"
+            BorderBrush="{StaticResource Brush.Border}"
+            BorderThickness="1"
+            CornerRadius="10"
+            Padding="16,14">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <TextBlock
+                        x:Name="MessageText"
+                        TextWrapping="Wrap"
+                        LineHeight="21"
+                        Foreground="{StaticResource Brush.Fg}" />
+                    <TextBlock
+                        x:Name="DetailText"
+                        Margin="0,10,0,0"
+                        TextWrapping="Wrap"
+                        LineHeight="19"
+                        FontSize="12"
+                        Foreground="{StaticResource Brush.FgMuted}"
+                        Visibility="Collapsed" />
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+
+        <Grid Grid.Row="3" Margin="0,14,0,0" Height="6">
+            <ProgressBar
+                x:Name="ActivityBar"
+                Height="4"
+                VerticalAlignment="Center"
+                Foreground="{StaticResource Brush.Accent}"
+                Background="#E7E7E1"
+                BorderThickness="0"
+                Visibility="Collapsed" />
+        </Grid>
+
+        <Grid Grid.Row="4" Margin="0,16,0,0">
+            <Button
+                x:Name="ReleasePageButton"
+                HorizontalAlignment="Left"
+                Style="{StaticResource LinkButton}"
+                Content="查看发布页"
+                Click="ReleasePage_Click" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button
+                    x:Name="LaterButton"
+                    Margin="0,0,8,0"
+                    Style="{StaticResource SecondaryButton}"
+                    Content="稍后"
+                    Click="Later_Click" />
+                <Button
+                    x:Name="ActionButton"
+                    Style="{StaticResource PrimaryButton}"
+                    Content="立即下载"
+                    IsDefault="True"
+                    Click="Action_Click" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

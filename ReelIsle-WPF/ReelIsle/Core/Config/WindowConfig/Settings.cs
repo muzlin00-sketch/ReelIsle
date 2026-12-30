@@ -38,6 +38,10 @@ namespace ReelIsle.Core.WindowConfig
 
             EnableLanServer = false;
             LanServerPort = ReelIsle.Core.Lan.LanServer.DEFAULT_PORT;
+
+            UpdateAutoCheck = true;
+            UpdateAutoDownload = true;
+            UpdateLastCheckUtc = string.Empty;
         }
 
         /// <summary>
@@ -61,6 +65,21 @@ namespace ReelIsle.Core.WindowConfig
         /// </para>
         /// </summary>
         public string LanAccessPassword { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 启动后是否自动检查更新（每 24 小时最多一次，检查在后台延迟执行）。
+        /// </summary>
+        public bool UpdateAutoCheck { get; set; }
+
+        /// <summary>
+        /// 发现更新后是否自动下载更新包（仍需用户确认后才会安装）。
+        /// </summary>
+        public bool UpdateAutoDownload { get; set; }
+
+        /// <summary>
+        /// 上次自动/手动启动更新检查的 UTC 时间（ISO 8601）。空字符串表示从未检查。
+        /// </summary>
+        public string UpdateLastCheckUtc { get; set; } = string.Empty;
 
         public static List<int> BackUpPeriods = new List<int> { 1, 3, 7, 15, 30 };
 

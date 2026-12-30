@@ -2,22 +2,26 @@
 #
 # 用法：
 #   pwsh -NoProfile -File .\scripts\build-installer.ps1
-#   pwsh -NoProfile -File .\scripts\build-installer.ps1 -Version 2026.12 -AppVersion 2026.12.0
+#   pwsh -NoProfile -File .\scripts\build-installer.ps1 -Version 2026.12.1 -AppVersion 2026.12.1.0
 #
 # 前置：装了 Inno Setup 6（winget install JRSoftware.InnoSetup）。
-# 输入：release\ReelIsle-<短版本>-portable-win-x64.zip（默认 2026.12）
+# 输入：release\ReelIsle-<短版本>-portable-win-x64.zip（默认 2026.12.1）
 # 输出：release\ReelIsle-<短版本>-setup-win-x64.exe
 #
 # 安装器使用新 AppId、默认装到 %LOCALAPPDATA%\Programs\ReelIsle，与旧 Jvedio 安装并存：
 # 不覆盖、不卸载、不关闭旧版。安装包不签名，首次运行会有 SmartScreen 提示，README 里写了怎么过。
 
 param(
-    [string]$Version = '2026.12',
-    [string]$AppVersion = '2026.12.0',
+    [string]$Version = '2026.12.1',
+    [string]$AppVersion = '2026.12.1.0',
     [string]$PortableZip = ''
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($AppVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+    throw "AppVersion 必须是四段文件版本（如 2026.12.1.0），当前为：$AppVersion。在线更新源的版本号取自安装包 PE FileVersion。"
+}
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $releaseDir = Join-Path $repoRoot 'release'
@@ -54,8 +58,13 @@ $exePath = Join-Path $stageDir 'ReelIsle.exe'
 if (-not (Test-Path -LiteralPath $exePath)) {
     throw "暂存目录里没有 ReelIsle.exe，发布包结构不对：$stageDir"
 }
+$updaterExePath = Join-Path $stageDir 'Update\ReelIsle.Updater.exe'
+if (-not (Test-Path -LiteralPath $updaterExePath)) {
+    throw "便携包里缺少 Update\ReelIsle.Updater.exe，发布包不是带自动更新的构建：$stageDir"
+}
 $exeSize = (Get-Item -LiteralPath $exePath).Length
 Write-Host "      ReelIsle.exe = $exeSize 字节"
+Write-Host "      更新助手 = $((Get-Item -LiteralPath $updaterExePath).Length) 字节"
 
 Write-Host "[2/3] 编译安装包 ..."
 $issPath = Join-Path $installerDir 'ReelIsle.iss'
@@ -70,7 +79,12 @@ if (-not (Test-Path -LiteralPath $setupPath)) {
     throw "没有生成安装包：$setupPath"
 }
 $setupSize = (Get-Item -LiteralPath $setupPath).Length
+$setupFileVersion = (Get-Item -LiteralPath $setupPath).VersionInfo.FileVersion.Trim()
+if ($setupFileVersion -ne $AppVersion) {
+    throw "安装包 PE FileVersion 为 $setupFileVersion，与 AppVersion $AppVersion 不一致；在线更新 appcast 会生成错误版本号。"
+}
 Write-Host ("      安装包: {0}  ({1:N2} MB)" -f $setupPath, ($setupSize / 1MB))
+Write-Host "      文件版本: $setupFileVersion"
 Write-Host ("      SHA-256: {0}" -f (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash)
 
 Remove-Item -LiteralPath $stageDir -Recurse -Force

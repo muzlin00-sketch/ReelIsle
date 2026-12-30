@@ -13,7 +13,7 @@
 [CmdletBinding()]
 param(
     [string]$Configuration = 'Release',
-    [string]$Version = '2026.12'
+    [string]$Version = '2026.12.1'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -79,7 +79,8 @@ Copy-PackTree -SourceDir (Join-Path $binDir 'AvalonEdit') -RelativeDir 'AvalonEd
 Copy-PackTree -SourceDir (Join-Path $binDir 'Data') -RelativeDir 'Data' -ExcludeExtensions @('.pdb')
 Copy-PackTree -SourceDir (Join-Path $binDir 'x64') -RelativeDir 'x64' -ExcludeExtensions @('.pdb', '.xml')
 Copy-PackTree -SourceDir (Join-Path $binDir 'x86') -RelativeDir 'x86' -ExcludeExtensions @('.pdb', '.xml')
-Write-Host '[2/5] 已复制新构建产物（ReelIsle.exe / ReelIsle.Core.dll / 原第三方 DLL 原名 / x64+x86 / AvalonEdit / Data）'
+Copy-PackTree -SourceDir (Join-Path $binDir 'Update') -RelativeDir 'Update' -ExcludeExtensions @('.pdb', '.xml')
+Write-Host '[2/5] 已复制新构建产物（ReelIsle.exe / ReelIsle.Core.dll / 原第三方 DLL 原名 / x64+x86 / AvalonEdit / Data / Update 更新助手）'
 
 # 3. 四个原始爬虫插件（原 DLL 与 main.json/config.json/images 原样打包；CommonNet 依赖放插件根）
 $pluginSrc = Join-Path $repoRoot 'plugins'
@@ -102,6 +103,9 @@ Write-Host '[4/5] 已从源码 Resources\Web 复制 Web 静态页（含第三方
 $required = @(
     'ReelIsle.exe', 'ReelIsle.exe.config', 'ReelIsle.Core.dll', 'SuperUtils.dll', 'CommonNet.dll', 'SuperControls.Style.dll', 'HtmlAgilityPack.dll',
     'Web\index.html', 'config.ini', 'Data\theme.json',
+    'Update\ReelIsle.Updater.exe', 'Update\ReelIsle.Updater.exe.config', 'Update\NetSparkle.dll',
+    'Update\Chaos.NaCl.dll', 'Update\System.Text.Json.dll', 'Update\System.Text.Encodings.Web.dll',
+    'Update\Licenses\NOTICE.txt', 'Update\Licenses\NetSparkle.LICENSE.txt',
     'plugins\crawlers\bus\BusCrawler.dll', 'plugins\crawlers\bus\main.json',
     'plugins\crawlers\db\DBCrawler.dll', 'plugins\crawlers\db\main.json',
     'plugins\crawlers\fc2\FC2Crawler.dll', 'plugins\crawlers\fc2\main.json',

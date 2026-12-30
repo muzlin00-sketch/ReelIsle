@@ -15,12 +15,13 @@
 #define AppUrl "https://github.com/muzlin00-sketch/ReelIsle"
 ; 版本号可由 build-installer.ps1 用 /DAppVersion=... 覆盖，所以必须用 ifndef 包住：
 ; ISPP 里命令行 /D 只是"先定义"，脚本里再 #define 一次会把它盖掉。
-; AppVersion 为日历/文件版本 2026.12.0；发布包与安装包文件名用短版本 2026.12。
+; AppVersion 为四段文件版本（如 2026.12.0.0），同时写入安装包的 VersionInfoVersion，
+; 在线更新 appcast 的版本号取自安装包 PE FileVersion；发布包与安装包文件名用短版本。
 #ifndef AppVersion
-  #define AppVersion "2026.12.0"
+  #define AppVersion "2026.12.1.0"
 #endif
 #ifndef ShortVersion
-  #define ShortVersion "2026.12"
+  #define ShortVersion "2026.12.1"
 #endif
 
 #ifndef SourceDir
@@ -40,10 +41,10 @@ AppVerName={#AppDisplayName} {#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppUrl}
 AppSupportURL={#AppUrl}/issues
-VersionInfoVersion=2026.12.0.0
+VersionInfoVersion={#AppVersion}
 VersionInfoDescription={#AppDisplayName} 安装程序
 VersionInfoProductName={#AppDisplayName}
-VersionInfoProductVersion=2026.12.0.0
+VersionInfoProductVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppDisplayName}
 DisableProgramGroupPage=yes
@@ -75,7 +76,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 覆盖升级时保留用户配置文件与主题设置；程序数据在 data\ 下，本安装包不包含也不会触碰。
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "config.ini,Data\theme.json"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 仅在首次安装（文件不存在）时写入默认配置。
+Source: "{#SourceDir}\config.ini"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "{#SourceDir}\Data\theme.json"; DestDir: "{app}\Data"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [Icons]
 Name: "{group}\{#AppDisplayName}"; Filename: "{app}\ReelIsle.exe"; Comment: "启动 {#AppDisplayName}"

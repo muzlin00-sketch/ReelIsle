@@ -20,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Zip) {
-    $Zip = Join-Path $repoRoot 'release\ReelIsle-2026.12-portable-win-x64.zip'
+    $Zip = Join-Path $repoRoot 'release\ReelIsle-2026.12.1-portable-win-x64.zip'
 }
 foreach ($p in @($InstallDir, $Zip)) {
     if (-not (Test-Path -LiteralPath $p)) { throw "路径不存在：$p" }

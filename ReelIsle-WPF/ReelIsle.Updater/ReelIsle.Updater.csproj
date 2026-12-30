@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net472</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>ReelIsle.Updater</RootNamespace>
+    <AssemblyName>ReelIsle.Updater</AssemblyName>
+    <LangVersion>7.3</LangVersion>
+    <Version>2026.12.1.0</Version>
+    <AssemblyVersion>2026.12.1.0</AssemblyVersion>
+    <FileVersion>2026.12.1.0</FileVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Company>muzlin00-sketch</Company>
+    <Product>片屿 ReelIsle 更新助手</Product>
+    <AssemblyTitle>片屿 ReelIsle 更新助手</AssemblyTitle>
+    <Description>片屿 ReelIsle 自动更新助手（NetSparkleUpdater）</Description>
+    <ApplicationIcon>..\ReelIsle\Resources\ReelIsle.ico</ApplicationIcon>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NetSparkleUpdater.SparkleUpdater" Version="3.1.0" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Licenses\**\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

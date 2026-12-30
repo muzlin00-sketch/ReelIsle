@@ -280,6 +280,18 @@ namespace ReelIsle
             InitProxy();
             InitLang();
             InitLanServer();
+            InitUpdateSettings();
+        }
+
+        /// <summary>初始化自动更新设置项。</summary>
+        private void InitUpdateSettings()
+        {
+            try {
+                updateAutoCheckCheckBox.IsChecked = ConfigManager.Settings.UpdateAutoCheck;
+                updateAutoDownloadCheckBox.IsChecked = ConfigManager.Settings.UpdateAutoDownload;
+            } catch (Exception ex) {
+                App.Logger?.Error($"初始化更新设置失败: {ex.Message}");
+            }
         }
 
         #region "手机网页版"
@@ -1137,6 +1149,10 @@ namespace ReelIsle
             // 监听
             ConfigManager.Settings.ListenEnabled = vieModel.ListenEnabled;
             ConfigManager.Settings.ListenPort = vieModel.ListenPort;
+
+            // 自动更新
+            ConfigManager.Settings.UpdateAutoCheck = updateAutoCheckCheckBox.IsChecked == true;
+            ConfigManager.Settings.UpdateAutoDownload = updateAutoDownloadCheckBox.IsChecked == true;
 
             // 手机网页版
             ApplyLanServerSettings();

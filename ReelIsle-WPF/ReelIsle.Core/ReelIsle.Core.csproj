@@ -20,10 +20,10 @@
     <LangVersion>7.3</LangVersion>
     <RootNamespace>ReelIsle.Core</RootNamespace>
     <AssemblyName>ReelIsle.Core</AssemblyName>
-    <!-- 与主程序同一发布版本：日历版本 2026.12.0，程序集/文件版本 2026.12.0.0 -->
-    <Version>2026.12.0</Version>
-    <AssemblyVersion>2026.12.0.0</AssemblyVersion>
-    <FileVersion>2026.12.0.0</FileVersion>
+<!-- 与主程序同一发布版本：日历版本 2026.12.1，程序集/文件版本 2026.12.1.0 -->
+  <Version>2026.12.1</Version>
+  <AssemblyVersion>2026.12.1.0</AssemblyVersion>
+  <FileVersion>2026.12.1.0</FileVersion>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest</AnalysisLevel>

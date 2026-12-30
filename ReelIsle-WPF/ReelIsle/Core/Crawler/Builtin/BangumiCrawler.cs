@@ -23,7 +23,7 @@ namespace ReelIsle.Core.Crawler.Builtin
         // 导演 / 动画制作 / 题材标签全靠它们。
         private const string DETAIL_URL = "https://api.bgm.tv/v0/subjects/{0}";
         private const string WEB_URL = "https://bgm.tv/subject/{0}";
-        private const string USER_AGENT = "ReelIsle/2026.12 (+https://github.com/muzlin00-sketch/ReelIsle)";
+        private const string USER_AGENT = "ReelIsle/2026.12.1 (+https://github.com/muzlin00-sketch/ReelIsle)";
 
         public string Id => "bangumi";
 

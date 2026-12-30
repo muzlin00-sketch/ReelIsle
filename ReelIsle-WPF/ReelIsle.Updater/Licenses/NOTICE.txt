@@ -1,0 +1,36 @@
+片屿 ReelIsle 更新助手（ReelIsle.Updater）随附的第三方组件
+============================================================
+
+本目录中的程序集由主程序更新助手使用，均为未修改的第三方二进制，适用各自的许可证。
+源码与许可证信息以各项目官方仓库为准；本目录随附对应许可证文本。
+
+1. NetSparkleUpdater / NetSparkle（NetSparkle.dll）3.1.0
+   项目：https://github.com/NetSparkleUpdater/NetSparkle
+   作者：Deadpikle、Dirk Eisenberg 及贡献者
+   许可证：MIT（见 NetSparkle.LICENSE.txt）
+   用途：读取并验证 Sparkle appcast、Ed25519 验签、下载更新包、调度安装器。
+
+2. Chaos.NaCl（Chaos.NaCl.dll）0.9.4（NetSparkleUpdater 维护版）
+   项目：https://github.com/NetSparkleUpdater/Chaos.NaCl
+   作者：Deadpikle、CodesInChaos 等
+   许可证：MIT；其中 Ed25519Signer 基于 BouncyCastle（MIT），其余若干算法原始实现为
+   Public Domain（详见 Chaos.NaCl.LICENSE.txt）。
+   用途：Ed25519 签名验证。
+
+3. Microsoft .NET 组件
+   项目：https://github.com/dotnet/runtime 、https://github.com/dotnet/maintenance-packages
+   作者：.NET Foundation and Contributors
+   许可证：MIT（见 dotnet.LICENSE.txt）；其他第三方声明见 dotnet.THIRD-PARTY-NOTICES.txt
+   随附程序集：
+   - System.Text.Json.dll
+   - System.IO.Pipelines.dll
+   - System.Text.Encodings.Web.dll
+   - Microsoft.Bcl.AsyncInterfaces.dll
+   - System.Buffers.dll
+   - System.Memory.dll
+   - System.Runtime.CompilerServices.Unsafe.dll
+   - System.Threading.Tasks.Extensions.dll
+   - System.Numerics.Vectors.dll
+   - System.ValueTuple.dll
+
+依赖包版本以仓库 ReelIsle-WPF/ReelIsle.Updater/ReelIsle.Updater.csproj 与构建锁定版本为准。

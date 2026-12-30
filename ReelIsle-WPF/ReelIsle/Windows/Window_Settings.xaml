@@ -182,6 +182,35 @@
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
 
+                            <TextBlock Style="{StaticResource SettingTitleStyle}" Text="更新" />
+                            <StackPanel
+                                Grid.Column="1"
+                                Margin="5"
+                                Orientation="Vertical">
+                                <CheckBox
+                                    x:Name="updateAutoCheckCheckBox"
+                                    Content="启动后自动检查更新（每 24 小时）"
+                                    ToolTip="关闭后仍可在菜单中手动检查更新" />
+                                <CheckBox
+                                    x:Name="updateAutoDownloadCheckBox"
+                                    Margin="0,4,0,0"
+                                    Content="发现更新后自动下载"
+                                    ToolTip="更新包下载完成后会校验 Ed25519 签名，安装前仍会询问你" />
+                                <TextBlock
+                                    Margin="0,4,0,0"
+                                    Style="{StaticResource BaseTextBlock}"
+                                    Foreground="{DynamicResource Semantic.Fg.Secondary}"
+                                    Text="更新包只从本项目 GitHub Releases 获取，并校验发布签名。安装前会自动关闭主程序，完成后重新打开；影片库和设置不会丢失。"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
                             <TextBlock Style="{StaticResource SettingTitleStyle}" Text="状态" />
                             <WrapPanel
                                 Grid.Column="1"

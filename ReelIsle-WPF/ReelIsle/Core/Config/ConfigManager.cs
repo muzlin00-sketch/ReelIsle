@@ -15,7 +15,7 @@ namespace ReelIsle
 {
     public static class ConfigManager
     {
-        public const string RELEASE_DATE = "2026-12-27";
+        public const string RELEASE_DATE = "2026-12-30";
 
         private static bool Loaded { get; set; } = false;
 
